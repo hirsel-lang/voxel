@@ -156,7 +156,7 @@ fn oracle_face_ao(
 // Hand-derived corner AO truth table, indexed by side1 | (side2 << 1) | (diagonal << 2):
 // both sides solid -> 0 (fully occluded, diagonal ignored); otherwise 3 minus the solid count.
 fn oracle_corner_ao(side1: u32, side2: u32, diagonal: u32) -> u8 noalloc {
-    let table: Inline[u8, 8] =[3, 2, 2, 0, 2, 1, 1, 0]
+    let table: Inline[u8, 8] = [3, 2, 2, 0, 2, 1, 1, 0]
     table[int.widen(side1 | (side2 << 1u32) | (diagonal << 2u32))]
 }
 
@@ -479,7 +479,7 @@ fn oracle_ground_bfs(
         let xy = cur / sz
         let x = xy % sx
         let y = xy / sx
-        let dirs: Inline[(i32, i32, i32), 6] =[
+        let dirs: Inline[(i32, i32, i32), 6] = [
             (1, 0, 0),
             (-1, 0, 0),
             (0, 1, 0),
@@ -684,12 +684,12 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
     let mut base_c0 = chunk_mixed_empty()
     let mut tmp_rle: Bytes = list.with_capacity(65536)
     encode_chunk_rle(w.chunks[0], false, dummy, mut tmp_rle)
-    let _ = result.unwrap(decode_chunk_rle_into(tmp_rle, 0, list.len(tmp_rle), false, dummy,
-        mut base_c0))
+    let _ = result.unwrap(
+        decode_chunk_rle_into(tmp_rle, 0, list.len(tmp_rle), false, dummy, mut base_c0))
     let mut solver = collapse_solver_new(w, 0, 32u16, 16384, 2048, mats)
     let mut q = remesh_queue_new()
     let mut h = std.sha256.start()
-    let cmds: Inline[VoxelCarveCmd, 6] =[
+    let cmds: Inline[VoxelCarveCmd, 6] = [
         make_sphere_carve_cmd(10, 4, 4, 3, 1),
         make_box_carve_cmd(24, 1, 6, 12, 2, 12, 2),
         make_sphere_carve_cmd(15, 3, 30, 4, 3),
@@ -856,7 +856,7 @@ fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
     let mut mscratch = mesher_scratch_new()
     let mut mout = mesh_output_new(64)
     // Neighbour (x, y, z) per placement.
-    let nbr: Inline[u64, 24] =[
+    let nbr: Inline[u64, 24] = [
         6,
         6,
         6,
@@ -883,7 +883,7 @@ fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
         4,
     ]
     // Hit corner per (placement, dir) for dirs +Y, -Y, +X, -X, +Z, -Z; 4 = no corner hit.
-    let hit_corner: Inline[u8, 48] =[
+    let hit_corner: Inline[u8, 48] = [
         2,
         4,
         2,
@@ -1047,7 +1047,7 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let mut rng: u64 = 0x0123456789ABCDEFu64
     let mut hier_steps: u64 = 0
     let mut brute_steps: u64 = 0
-    let edge_rays: Inline[RayFp, 6] =[
+    let edge_rays: Inline[RayFp, 6] = [
         RayFp(ox: 0 * FP_ONE + FP_HALF, oy: 0 * FP_ONE + FP_HALF, oz: 0 * FP_ONE + FP_HALF,
             dx: FP_ONE, dy: FP_ONE, dz: FP_ONE, max_t_fp: 100u64 * 65536u64),
         RayFp(ox: 60 * FP_ONE + FP_HALF, oy: 60 * FP_ONE + FP_HALF, oz: 60 * FP_ONE + FP_HALF,
@@ -1501,11 +1501,11 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
         assert(hb.hit == hv.hit)
         collapse_notify_box_carved(mut solver, w, 7, 0, 7, 14, 6, 14, mats)
         let _ = collapse_step(mut solver, mut w, 10000, 16u32, mut out_carves, mut out_debris)
-        let filled = world_fill_box(mut w, VoxelCoord(x: 3, y: 1, z: 3), VoxelCoord(x: 9, y: 7,
-            z: 9), TEST_MAT_STONE)
+        let filled = world_fill_box(mut w, VoxelCoord(x: 3, y: 1, z: 3),
+            VoxelCoord(x: 9, y: 7, z: 9), TEST_MAT_STONE)
         assert(filled > 0u64)
-        assert(world_box_has_solid(w, VoxelCoord(x: 0, y: 0, z: 0), VoxelCoord(x: 32, y: 32,
-            z: 32)))
+        assert(
+            world_box_has_solid(w, VoxelCoord(x: 0, y: 0, z: 0), VoxelCoord(x: 32, y: 32, z: 32)))
         let _ = update_chunk_air_vis(mut w.chunks[0], mut air_scratch)
         let _ = probe_reverb_fp(w, 10 * FP_ONE, 6 * FP_ONE, 10 * FP_ONE, 32u64 * 65536u64, 16u32)
         let _ = probe_occlusion_fp(w, 2 * FP_ONE, 5 * FP_ONE, 8 * FP_ONE, 20 * FP_ONE, 5 * FP_ONE,
@@ -1590,8 +1590,8 @@ fn v6_wire_rle_flate_delta_roundtrip() -> Result[(), ()] {
     let mut damaged = chunk_mixed_empty()
     let mut rle_scratch: Bytes = list.with_capacity(65536)
     encode_chunk_rle(base, false, dummy, mut rle_scratch)
-    let _ = result.unwrap(decode_chunk_rle_into(rle_scratch, 0, list.len(rle_scratch), false, dummy,
-        mut damaged))
+    let _ = result.unwrap(
+        decode_chunk_rle_into(rle_scratch, 0, list.len(rle_scratch), false, dummy, mut damaged))
     let _ = carve_sphere_chunk(mut damaged, 16, 12, 16, 5)
     let _ = carve_box_chunk(mut damaged, 4, 8, 4, 10, 16, 10)
     damaged.rev = 42
@@ -1602,13 +1602,13 @@ fn v6_wire_rle_flate_delta_roundtrip() -> Result[(), ()] {
     encode_chunk_wire(coord, damaged, true, base, mut rle_scratch, mut wire_delta)
     assert(list.len(wire_delta) < 4096)
     let mut dec_full = chunk_mixed_empty()
-    let h_full = result.unwrap(decode_chunk_wire_into(wire_full, dummy, mut rle_scratch,
-        mut dec_full))
+    let h_full = result.unwrap(
+        decode_chunk_wire_into(wire_full, dummy, mut rle_scratch, mut dec_full))
     assert(h_full.coord == coord && h_full.chunk_rev == 42u32 && !h_full.is_xor_delta)
     assert(chunk_sha256(dec_full) == chunk_sha256(damaged))
     let mut dec_delta = chunk_mixed_empty()
-    let h_delta = result.unwrap(decode_chunk_wire_into(wire_delta, base, mut rle_scratch,
-        mut dec_delta))
+    let h_delta = result.unwrap(
+        decode_chunk_wire_into(wire_delta, base, mut rle_scratch, mut dec_delta))
     assert(h_delta.coord == coord && h_delta.chunk_rev == 42u32 && h_delta.is_xor_delta)
     assert(chunk_sha256(dec_delta) == chunk_sha256(damaged))
     let solid_c = chunk_solid(TEST_MAT_METAL)
@@ -1781,8 +1781,8 @@ fn b1_box_has_solid_matches_voxel_scan() -> Result[(), ()] {
     let mut rng: u64 = 0xB0C5B0C5u64
     let mut points: List[VoxelCoord] = list.new()
     for _ in 0u64 .. 48u64 {
-        let p = VoxelCoord(x: rand_in(mut rng, -32, 32), y: rand_in(mut rng, 0, 32), z: rand_in(
-            mut rng, -32, 32))
+        let p = VoxelCoord(x: rand_in(mut rng, -32, 32), y: rand_in(mut rng, 0, 32),
+            z: rand_in(mut rng, -32, 32))
         let _ = world_set_voxel(mut w, p.x, p.y, p.z, TEST_MAT_METAL)
         list.push(mut points, p)
     }

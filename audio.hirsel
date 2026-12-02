@@ -30,7 +30,7 @@ pub type OcclusionProbeResult: send + cross {
 
 // 16 deterministic nearly-uniform Fibonacci-sphere unit directions in FP16 (|d| ~= 65536).
 // Upper hemisphere and horizontal/downward directions balanced for indoor/outdoor room detection.
-const REVERB_DIRS_X: Inline[i64, 16] =[
+const REVERB_DIRS_X: Inline[i64, 16] = [
     0,
     29055,
     -26415,
@@ -49,7 +49,7 @@ const REVERB_DIRS_X: Inline[i64, 16] =[
     -25086,
 ]
 
-const REVERB_DIRS_Y: Inline[i64, 16] =[
+const REVERB_DIRS_Y: Inline[i64, 16] = [
     61440,
     53248,
     45056,
@@ -68,7 +68,7 @@ const REVERB_DIRS_Y: Inline[i64, 16] =[
     -61440,
 ]
 
-const REVERB_DIRS_Z: Inline[i64, 16] =[
+const REVERB_DIRS_Z: Inline[i64, 16] = [
     22813,
     25148,
     -39589,

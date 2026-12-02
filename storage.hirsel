@@ -82,11 +82,11 @@ pub type MaterialTable: key + send + cross {
 /// start with caller-chosen uniform defaults.
 pub fn material_table_new(default_span_bricks: u8, default_acoustic_weight_fp: u16) ->
     MaterialTable noalloc {
-    let mut span_bricks: Inline[u8, 256] =[default_span_bricks; 256]
-    let is_grounded: Inline[bool, 256] =[false; 256]
-    let mut acoustic_weight_fp: Inline[u16, 256] =[default_acoustic_weight_fp; 256]
-    let emissive: Inline[bool, 256] =[false; 256]
-    let tint_id: Inline[u8, 256] =[0; 256]
+    let mut span_bricks: Inline[u8, 256] = [default_span_bricks; 256]
+    let is_grounded: Inline[bool, 256] = [false; 256]
+    let mut acoustic_weight_fp: Inline[u16, 256] = [default_acoustic_weight_fp; 256]
+    let emissive: Inline[bool, 256] = [false; 256]
+    let tint_id: Inline[u8, 256] = [0; 256]
     span_bricks[0] = 0
     acoustic_weight_fp[0] = 0
     MaterialTable(
@@ -491,18 +491,18 @@ pub fn recompute_solid_sides(mut c: Chunk) noalloc {
 /// Recompute all L1/L2 OR and AND mips and solid_sides from L0 (noalloc).
 pub fn recompute_chunk_mips(mut c: Chunk) noalloc {
     if c.homogeneous_mat == HOMO_AIR {
-        c.occ_l1 =[0; 8]
+        c.occ_l1 = [0; 8]
         c.occ_l2 = 0
-        c.and_l1 =[0; 8]
+        c.and_l1 = [0; 8]
         c.and_l2 = 0
         c.solid_sides = 0
         c.air_vis = AIR_VIS_ALL
         return
     }
     if c.homogeneous_mat != HOMO_MIXED {
-        c.occ_l1 =[FULL_U64; 8]
+        c.occ_l1 = [FULL_U64; 8]
         c.occ_l2 = 0xFF
-        c.and_l1 =[FULL_U64; 8]
+        c.and_l1 = [FULL_U64; 8]
         c.and_l2 = 0xFF
         c.solid_sides = 0x3F
         c.air_vis = 0
@@ -671,8 +671,8 @@ pub fn world_is_solid(w: World, wx: i32, wy: i32, wz: i32) -> bool noalloc {
     let coord = voxel_to_chunk(wx, wy, wz)
     let existing = world_chunk_slot(w, coord)
     match existing {
-        Some(slot) => chunk_is_solid(w.chunks[slot], local_mod32(wx), local_mod32(wy), local_mod32(
-            wz)),
+        Some(slot) => chunk_is_solid(w.chunks[slot], local_mod32(wx), local_mod32(wy),
+            local_mod32(wz)),
         None => false,
     }
 }
@@ -682,8 +682,8 @@ pub fn world_material(w: World, wx: i32, wy: i32, wz: i32) -> u8 noalloc {
     let coord = voxel_to_chunk(wx, wy, wz)
     let existing = world_chunk_slot(w, coord)
     match existing {
-        Some(slot) => chunk_material(w.chunks[slot], local_mod32(wx), local_mod32(wy), local_mod32(
-            wz)),
+        Some(slot) => chunk_material(w.chunks[slot], local_mod32(wx), local_mod32(wy),
+            local_mod32(wz)),
         None => MAT_AIR,
     }
 }

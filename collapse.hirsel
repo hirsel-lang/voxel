@@ -102,7 +102,7 @@ pub fn brick_flood_64(seed: u64, solid: u64) -> u64 noalloc {
 ///   +X / -X: bit `(dy << 2) | dz`
 ///   +Z / -Z: bit `(dy << 2) | dx`
 pub fn brick_component_faces(comp_bits: u64) -> Inline[u16, 6] noalloc {
-    let mut faces: Inline[u16, 6] =[0; 6]
+    let mut faces: Inline[u16, 6] = [0; 6]
     faces[0] = int.truncate(comp_bits >> 48u64)
     faces[1] = int.truncate(comp_bits & 0xFFFFu64)
     let mut f_px: u16 = 0
@@ -353,8 +353,8 @@ fn build_chunk_neighbors(w: World) -> List[Inline[u32, 6]] {
     let mut out: List[Inline[u32, 6]] = list.with_capacity(n)
     for slot in 0u64 .. n {
         let c = w.coords[slot]
-        let mut nb: Inline[u32, 6] =[NO_NODE; 6]
-        let dirs: Inline[(i32, i32, i32), 6] =[
+        let mut nb: Inline[u32, 6] = [NO_NODE; 6]
+        let dirs: Inline[(i32, i32, i32), 6] = [
             (0, 1, 0),
             (0, -1, 0),
             (1, 0, 0),
@@ -693,10 +693,10 @@ pub fn collapse_notify_brick_carved(
     let max_depth = solver.max_depth
     let c = w.chunks[slot_u]
     let new_bits = chunk_brick_bits(c, bx, by, bz)
-    let mut comp_bits: Inline[u64, 32] =[0; 32]
+    let mut comp_bits: Inline[u64, 32] = [0; 32]
     let comp_count = extract_brick_components(new_bits, mut comp_bits)
-    let mut comp_grounded: Inline[bool, 32] =[false; 32]
-    let mut comp_span: Inline[u16, 32] =[0; 32]
+    let mut comp_grounded: Inline[bool, 32] = [false; 32]
+    let mut comp_span: Inline[u16, 32] = [0; 32]
     for ci in 0u64 .. comp_count {
         let (gr, sp) = component_span_and_grounded(
             c,
@@ -1023,8 +1023,8 @@ fn emit_cleared_mask_cmds(
     let cy: i16 = int.truncate(entry.chunk_coord.y)
     let cz: i16 = int.truncate(entry.chunk_coord.z)
     if brick_now_empty {
-        let _ = list.push_within(mut out_carves, make_brick_clear_cmd(cx, cy, cz, entry.brick_idx,
-            entry.seq))
+        let _ = list.push_within(mut out_carves,
+            make_brick_clear_cmd(cx, cy, cz, entry.brick_idx, entry.seq))
         return
     }
     for byte_idx in 0u64 .. 8u64 {

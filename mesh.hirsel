@@ -65,7 +65,7 @@ pub fn empty_neighbors() -> NeighborSlots noalloc {
 
 /// Gather the 27-slot neighborhood around `coord` from `World` (zero allocation).
 pub fn gather_neighbors(w: World, coord: ChunkCoord) -> NeighborSlots {
-    let mut slots: Inline[u64, 27] =[NO_NEIGHBOR; 27]
+    let mut slots: Inline[u64, 27] = [NO_NEIGHBOR; 27]
     let mut dy: i32 = -1
     while dy <= 1 {
         let mut dx: i32 = -1
@@ -240,7 +240,7 @@ fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: Lis
         pad_occ[33 * PAD_STRIDE + x + 1] = w_py
     }
     // 4 edge/corner columns: (0,0), (33,0), (0,33), (33,33).
-    let corners: Inline[(i32, i32, u64, u64, u64, u64), 4] =[
+    let corners: Inline[(i32, i32, u64, u64, u64, u64), 4] = [
         (-1, -1, 0, 0, 31, 31),
         (1, -1, 33, 0, 0, 31),
         (-1, 1, 0, 33, 31, 0),
@@ -748,10 +748,10 @@ fn mesh_from_padded(
 fn reset_mesh_output(mut out: MeshOutput) {
     list.clear(mut out.quad8_bytes)
     list.clear(mut out.quad4_bytes)
-    out.face_begin =[0; 6]
-    out.face_count =[0; 6]
-    out.face_aabb_min =[32; 18]
-    out.face_aabb_max =[0; 18]
+    out.face_begin = [0; 6]
+    out.face_count = [0; 6]
+    out.face_aabb_min = [32; 18]
+    out.face_aabb_max = [0; 18]
     out.quad_count = 0
 }
 

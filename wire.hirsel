@@ -187,18 +187,18 @@ pub fn decode_chunk_wire_into(
         if hdr.homogeneous_mat == HOMO_AIR {
             list.fill_slice(mut dst.occ_l0, 0, list.len(dst.occ_l0), 0)
             list.fill_slice(mut dst.materials, 0, list.len(dst.materials), MAT_AIR)
-            dst.occ_l1 =[0; 8]
+            dst.occ_l1 = [0; 8]
             dst.occ_l2 = 0
-            dst.and_l1 =[0; 8]
+            dst.and_l1 = [0; 8]
             dst.and_l2 = 0
             dst.solid_sides = 0
             dst.air_vis = AIR_VIS_ALL
         } else {
             list.fill_slice(mut dst.occ_l0, 0, list.len(dst.occ_l0), FULL_U32)
             list.fill_slice(mut dst.materials, 0, list.len(dst.materials), hdr.homogeneous_mat)
-            dst.occ_l1 =[FULL_U64; 8]
+            dst.occ_l1 = [FULL_U64; 8]
             dst.occ_l2 = 0xFFu8
-            dst.and_l1 =[FULL_U64; 8]
+            dst.and_l1 = [FULL_U64; 8]
             dst.and_l2 = 0xFFu8
             dst.solid_sides = 0x3Fu8
             dst.air_vis = 0
