@@ -765,7 +765,7 @@ fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_
 // across x86_64 Linux and aarch64 Darwin. Computed on x86_64 Linux and written
 // by hand below.
 const V1_EXPECTED_SHA256: String =
-    "4a3daae391c4abf8050a6f27e73890d08be4a6e9a156da5b6641cb00276dc57a"
+    "564a00b5c532e7a0438ab434ada5c4f0262ab0706805b827212d1efb69798c01"
 
 /// V1: Catches any ISA-, backend-, or float-rounding divergence across x86_64/aarch64
 /// and Cranelift/LLVM by hashing a full replay of carves, collapses, DDA rays,
@@ -1296,6 +1296,61 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
     assert(!world_is_solid(w3, 2, 10, 4))
     assert(world_is_solid(w3, 16, 10, 4))
     assert_world_matches_ground_bfs(w3, 32, 32, 32, 0, mats)
+    Ok(())
+}
+
+fn split_brick_world() -> World {
+    let mut w = world_new()
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+    for y in 0i32 .. 12i32 {
+        for z in 0i32 .. 4i32 {
+            let m: u8 = if y == 0 {
+                TEST_MAT_GROUND
+            } else {
+                TEST_MAT_METAL
+            }
+            if y < 8i32 {
+                let _ = world_set_voxel(mut w, 0, y, z, m)
+            }
+            let _ = world_set_voxel(mut w, 3, y, z, m)
+        }
+    }
+    w
+}
+
+/// A2: Catches collapse command streams that clear more (or less) than the authority did:
+/// brick (0, 1, 0) holds a grounded wall at x = 0 and a severed wall at x = 3, and brick
+/// (0, 2, 0) holds only the severed wall. Replaying the emitted carve commands onto a copy
+/// of the pre-collapse world must reproduce the authority world voxel for voxel.
+@test
+fn a2_collapse_command_replay_matches_authority() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut wa = split_brick_world()
+    let mut wr = split_brick_world()
+    let mut solver = collapse_solver_new(wa, 0, 60u16, 4096, 512, mats)
+    let sever = make_box_carve_cmd(3, 1, 0, 1, 3, 4, 1)
+    let _ = apply_carve_cmd(mut wa, sever)
+    let _ = apply_carve_cmd(mut wr, sever)
+    collapse_notify_box_carved(mut solver, wa, 3, 1, 0, 4, 4, 4, mats)
+    let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(4096)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(1024)
+    let _ = run_collapse_to_convergence(mut solver, mut wa, 50000, mut out_carves, mut out_debris)
+    for z in 0i32 .. 4i32 {
+        for y in 4i32 .. 8i32 {
+            assert(world_is_solid(wa, 0, y, z))
+        }
+        for y in 4i32 .. 12i32 {
+            assert(!world_is_solid(wa, 3, y, z))
+        }
+    }
+    let _ = replay_carve_cmds(mut wr, out_carves)
+    for y in 0i32 .. 32i32 {
+        for x in 0i32 .. 32i32 {
+            for z in 0i32 .. 32i32 {
+                assert(world_material(wr, x, y, z) == world_material(wa, x, y, z))
+            }
+        }
+    }
     Ok(())
 }
 

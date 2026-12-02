@@ -8,11 +8,16 @@ pub const CMD_BOX_CARVE: u8 = 3
 
 pub const CMD_VOXEL_SET: u8 = 4
 
+pub const CMD_BRICK_MASK_CLEAR: u8 = 5
+
 /// Fixed 12-byte deterministic carve / edit command (PROSPECT §4).
 /// - op == CMD_SPHERE_CARVE (1): radius = param, center = (x, y, z).
 /// - op == CMD_BRICK_CLEAR  (2): chunk = (x, y, z), brick_idx = param | ((flags & 1) << 8).
 /// - op == CMD_BOX_CARVE    (3): min corner = (x, y, z), size = (param, flags & 0xFF, (flags >> 8) & 0xFF).
 /// - op == CMD_VOXEL_SET    (4): pos = (x, y, z), material = param.
+/// - op == CMD_BRICK_MASK_CLEAR (5): chunk = (x, y, z), brick_idx = flags & 0x1FF,
+///   byte = (flags >> 9) & 7; clears the brick voxels whose `chunk_brick_bits` index is
+///   `(byte << 3) | b` for each set bit b of param.
 pub type VoxelCarveCmd: key + send + cross + codec {
     op: u8,
     param: u8,
@@ -42,6 +47,20 @@ pub fn make_brick_clear_cmd(cx: i16, cy: i16, cz: i16, brick_idx: u16, seq: u16)
     let param: u8 = int.truncate(brick_idx & 0xFFu16)
     let flags: u16 = (brick_idx >> 8u16) & 1u16
     VoxelCarveCmd(op: CMD_BRICK_CLEAR, param, flags, x: cx, y: cy, z: cz, seq)
+}
+
+pub fn make_brick_mask_clear_cmd(
+    cx: i16,
+    cy: i16,
+    cz: i16,
+    brick_idx: u16,
+    byte_idx: u8,
+    mask: u8,
+    seq: u16,
+) -> VoxelCarveCmd noalloc {
+    let byte16: u16 = int.widen(byte_idx & 7u8)
+    let flags: u16 = (brick_idx & 0x1FFu16) | (byte16 << 9u16)
+    VoxelCarveCmd(op: CMD_BRICK_MASK_CLEAR, param: mask, flags, x: cx, y: cy, z: cz, seq)
 }
 
 pub fn make_box_carve_cmd(x: i16, y: i16, z: i16, dx: u8, dy: u8, dz: u8, seq: u16) ->
@@ -257,6 +276,53 @@ pub fn carve_box_chunk(mut c: Chunk, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32
 }
 
 /// Clear all solid voxels in brick (bx, by, bz) of a materialized chunk. Zero allocations.
+/// Clear the solid voxels of brick `brick_idx` selected by `mask` (bit index
+/// `(dy << 4) | (dx << 2) | dz`, as in `chunk_brick_bits`) in a materialized chunk.
+/// Returns the number of voxels cleared.
+pub fn clear_brick_mask_chunk(mut c: Chunk, brick_idx: u16, mask: u64) -> u32 noalloc {
+    if c.homogeneous_mat != HOMO_MIXED {
+        return 0
+    }
+    let bi: u64 = int.widen(brick_idx)
+    let bx = bi & 7
+    let by = (bi >> 3) & 7
+    let bz = (bi >> 6) & 7
+    let x0 = bx << 2
+    let y0 = by << 2
+    let z0 = bz << 2
+    let mut cleared: u32 = 0
+    let mut touched_boundary = false
+    let mut m = mask
+    while m != 0 {
+        let bit: u64 = int.widen(int.trailing_zeros(m))
+        m = m & (m - 1)
+        let dz = bit & 3
+        let dx = (bit >> 2) & 3
+        let dy = bit >> 4
+        let lx = x0 + dx
+        let ly = y0 + dy
+        let lz = z0 + dz
+        let col = col_index(lx, ly)
+        let zbit: u32 = 1u32 << (int.truncate(lz) : u32)
+        if (c.occ_l0[col] & zbit) != 0 {
+            c.occ_l0[col] = c.occ_l0[col] & ~zbit
+            c.materials[mat_index(lx, ly, lz)] = MAT_AIR
+            cleared += 1
+            if lx == 0 || lx == 31 || ly == 0 || ly == 31 || lz == 0 || lz == 31 {
+                touched_boundary = true
+            }
+        }
+    }
+    if cleared > 0 {
+        update_brick_mips(mut c, bx, by, bz)
+        if touched_boundary {
+            recompute_solid_sides(mut c)
+        }
+        c.rev = int.wrapping_add(c.rev, 1)
+    }
+    cleared
+}
+
 pub fn clear_brick_chunk(mut c: Chunk, bx: u64, by: u64, bz: u64) -> u32 noalloc {
     let x0: i32 = int.narrow(bx << 2)
     let y0: i32 = int.narrow(by << 2)
@@ -464,6 +530,20 @@ pub fn apply_carve_cmd(mut w: World, cmd: VoxelCarveCmd) -> u32 {
                     chunk_materialize(mut w.chunks[slot])
                 }
                 return clear_brick_chunk(mut w.chunks[slot], bx, by, bz)
+            }
+        }
+        return 0
+    }
+    if cmd.op == CMD_BRICK_MASK_CLEAR {
+        if let Some(slot) = world_chunk_slot(w, ChunkCoord(x, y, z)) {
+            if w.chunks[slot].homogeneous_mat != HOMO_AIR {
+                if w.chunks[slot].homogeneous_mat != HOMO_MIXED {
+                    chunk_materialize(mut w.chunks[slot])
+                }
+                let byte_shift: u64 = int.widen((cmd.flags >> 9u16) & 7u16)
+                let mask_lo: u64 = int.widen(cmd.param)
+                return clear_brick_mask_chunk(mut w.chunks[slot], cmd.flags & 0x1FFu16, mask_lo <<
+                    (byte_shift << 3))
             }
         }
         return 0

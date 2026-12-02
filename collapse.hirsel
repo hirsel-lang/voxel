@@ -916,50 +916,6 @@ fn es_maintain(mut s: CollapseSolver, budget: u64) -> bool noalloc {
     }
 }
 
-fn clear_component_voxels(mut c: Chunk, brick_idx: u16, comp_bits: u64) -> u32 noalloc {
-    if c.homogeneous_mat != HOMO_MIXED {
-        return 0
-    }
-    let bi: u64 = int.widen(brick_idx)
-    let bx = bi & 7
-    let by = (bi >> 3) & 7
-    let bz = (bi >> 6) & 7
-    let x0 = bx << 2
-    let y0 = by << 2
-    let z0 = bz << 2
-    let mut cleared: u32 = 0
-    let mut touched_boundary = false
-    let mut m = comp_bits
-    while m != 0 {
-        let bit: u64 = int.widen(int.trailing_zeros(m))
-        m = m & (m - 1)
-        let dz = bit & 3
-        let dx = (bit >> 2) & 3
-        let dy = bit >> 4
-        let lx = x0 + dx
-        let ly = y0 + dy
-        let lz = z0 + dz
-        let col = col_index(lx, ly)
-        let zbit: u32 = 1u32 << (int.truncate(lz) : u32)
-        if (c.occ_l0[col] & zbit) != 0 {
-            c.occ_l0[col] = c.occ_l0[col] & ~zbit
-            c.materials[mat_index(lx, ly, lz)] = MAT_AIR
-            cleared += 1
-            if lx == 0 || lx == 31 || ly == 0 || ly == 31 || lz == 0 || lz == 31 {
-                touched_boundary = true
-            }
-        }
-    }
-    if cleared > 0 {
-        update_brick_mips(mut c, bx, by, bz)
-        if touched_boundary {
-            recompute_solid_sides(mut c)
-        }
-        c.rev = int.wrapping_add(c.rev, 1)
-    }
-    cleared
-}
-
 fn unlink_brick_node(mut s: CollapseSolver, node_id: u32) noalloc {
     let n = s.nodes[int.widen(node_id)]
     let h_idx = brick_head_index(n.chunk_slot, n.brick_idx)
@@ -1052,6 +1008,34 @@ fn pop_detached_entry(mut s: CollapseSolver, idx: u64) -> DetachedEntry noalloc 
     )
 }
 
+/// Emit the carve commands that clear exactly `cleared_mask` from `entry`'s brick: one whole-brick
+/// clear when the brick is now empty, otherwise one masked clear per nonzero byte of the mask.
+fn emit_cleared_mask_cmds(
+    entry: DetachedEntry,
+    cleared_mask: u64,
+    brick_now_empty: bool,
+    mut out_carves: List[VoxelCarveCmd],
+) noalloc {
+    if cleared_mask == 0 {
+        return
+    }
+    let cx: i16 = int.truncate(entry.chunk_coord.x)
+    let cy: i16 = int.truncate(entry.chunk_coord.y)
+    let cz: i16 = int.truncate(entry.chunk_coord.z)
+    if brick_now_empty {
+        let _ = list.push_within(mut out_carves, make_brick_clear_cmd(cx, cy, cz, entry.brick_idx,
+            entry.seq))
+        return
+    }
+    for byte_idx in 0u64 .. 8u64 {
+        let byte_mask: u8 = int.truncate((cleared_mask >> (byte_idx << 3)) & 0xFFu64)
+        if byte_mask != 0u8 {
+            let _ = list.push_within(mut out_carves, make_brick_mask_clear_cmd(cx, cy, cz,
+                entry.brick_idx, int.truncate(byte_idx), byte_mask, entry.seq))
+        }
+    }
+}
+
 /// Run one deterministic Even-Shiloach maintenance tick that spends at most `work_budget` units
 /// (one per bucket decision or notified face direction) and resumes where the last tick stopped.
 /// When converged, clears all truly unsupported `(brick, component)` voxels from `World`
@@ -1101,17 +1085,13 @@ pub fn collapse_step(
         let entry = pop_detached_entry(mut solver, i)
         let cslot: u64 = int.widen(entry.chunk_slot)
         if w.chunks[cslot].homogeneous_mat == HOMO_MIXED {
-            cleared_voxels += clear_component_voxels(mut w.chunks[cslot], entry.brick_idx,
-                entry.bits)
+            let bi: u64 = int.widen(entry.brick_idx)
+            let before = chunk_brick_bits(w.chunks[cslot], bi & 7, (bi >> 3) & 7, (bi >> 6) & 7)
+            let cleared_mask = before & entry.bits
+            cleared_voxels += clear_brick_mask_chunk(mut w.chunks[cslot], entry.brick_idx,
+                cleared_mask)
+            emit_cleared_mask_cmds(entry, cleared_mask, before == cleared_mask, mut out_carves)
         }
-        let cmd = make_brick_clear_cmd(
-            int.truncate(entry.chunk_coord.x),
-            int.truncate(entry.chunk_coord.y),
-            int.truncate(entry.chunk_coord.z),
-            entry.brick_idx,
-            entry.seq,
-        )
-        let _ = list.push_within(mut out_carves, cmd)
         let bi: u64 = int.widen(entry.brick_idx)
         let wx: i32 = (entry.chunk_coord.x << 5i32) + (int.narrow((bi & 7) << 2) : i32) + 2
         let wy: i32 = (entry.chunk_coord.y << 5i32) + (int.narrow(((bi >> 3) & 7) << 2) : i32) + 2
