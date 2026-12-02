@@ -1783,6 +1783,12 @@ fn oracle_box_has_solid(w: World, min: VoxelCoord, max: VoxelCoord) -> bool {
 /// empty box reported solid. Oracle: OR of `world_is_solid` over every voxel in the box.
 @test
 fn b1_box_has_solid_matches_voxel_scan() -> Result[(), ()] {
+    // The box spans more than i32::MAX voxels along X, with a solid at its first voxel.
+    let mut wide = world_new()
+    let first = VoxelCoord(x: -1073741824, y: 0, z: 0)
+    let end = VoxelCoord(x: 1073741824, y: 1, z: 1)
+    let _ = world_set_voxel(mut wide, first.x, first.y, first.z, TEST_MAT_STONE)
+    assert(world_box_has_solid(wide, first, end))
     let mut w = world_new()
     add_solid_chunk(mut w, ChunkCoord(x: 1, y: 0, z: 0), TEST_MAT_STONE)
     add_air_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 1))

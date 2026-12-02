@@ -629,13 +629,13 @@ pub fn world_chunk_count(w: World) -> u64 noalloc {
 }
 
 /// Look up a chunk's slot index in World (no heap allocation).
-pub fn world_chunk_slot(w: World, coord: ChunkCoord) -> Option[u64] {
+pub fn world_chunk_slot(w: World, coord: ChunkCoord) -> Option[u64] noalloc {
     option.copied(map.get(w.index, coord))
 }
 
 /// Insert or replace a chunk at `coord`, returning its slot index.
 pub fn world_set_chunk(mut w: World, coord: ChunkCoord, take chunk: Chunk) -> u64 {
-    let existing = option.copied(map.get(w.index, coord))
+    let existing = world_chunk_slot(w, coord)
     match existing {
         Some(slot) => {
             let _ = list.set(mut w.chunks, slot, take chunk)
@@ -653,7 +653,7 @@ pub fn world_set_chunk(mut w: World, coord: ChunkCoord, take chunk: Chunk) -> u6
 
 /// Ensure a materialized mixed chunk exists at `coord` and return its slot.
 pub fn world_ensure_mixed_chunk(mut w: World, coord: ChunkCoord) -> u64 {
-    let existing = option.copied(map.get(w.index, coord))
+    let existing = world_chunk_slot(w, coord)
     match existing {
         Some(slot) => {
             chunk_materialize(mut w.chunks[slot])
@@ -667,9 +667,9 @@ pub fn world_ensure_mixed_chunk(mut w: World, coord: ChunkCoord) -> u64 {
 }
 
 /// Query solid occupancy in World coordinates (missing chunks are air).
-pub fn world_is_solid(w: World, wx: i32, wy: i32, wz: i32) -> bool {
+pub fn world_is_solid(w: World, wx: i32, wy: i32, wz: i32) -> bool noalloc {
     let coord = voxel_to_chunk(wx, wy, wz)
-    let existing = option.copied(map.get(w.index, coord))
+    let existing = world_chunk_slot(w, coord)
     match existing {
         Some(slot) => chunk_is_solid(w.chunks[slot], local_mod32(wx), local_mod32(wy), local_mod32(
             wz)),
@@ -678,9 +678,9 @@ pub fn world_is_solid(w: World, wx: i32, wy: i32, wz: i32) -> bool {
 }
 
 /// Query material in World coordinates (missing chunks are MAT_AIR).
-pub fn world_material(w: World, wx: i32, wy: i32, wz: i32) -> u8 {
+pub fn world_material(w: World, wx: i32, wy: i32, wz: i32) -> u8 noalloc {
     let coord = voxel_to_chunk(wx, wy, wz)
-    let existing = option.copied(map.get(w.index, coord))
+    let existing = world_chunk_slot(w, coord)
     match existing {
         Some(slot) => chunk_material(w.chunks[slot], local_mod32(wx), local_mod32(wy), local_mod32(
             wz)),
@@ -691,7 +691,7 @@ pub fn world_material(w: World, wx: i32, wy: i32, wz: i32) -> u8 {
 /// Set a voxel in World coordinates, creating or materializing the chunk as needed.
 pub fn world_set_voxel(mut w: World, wx: i32, wy: i32, wz: i32, mat: u8) -> bool {
     let coord = voxel_to_chunk(wx, wy, wz)
-    let existing = option.copied(map.get(w.index, coord))
+    let existing = world_chunk_slot(w, coord)
     match existing {
         Some(slot) => chunk_set_voxel(mut w.chunks[slot], local_mod32(wx), local_mod32(wy),
             local_mod32(wz), mat),
@@ -718,15 +718,18 @@ fn z_range_mask(lo: u64, hi: u64) -> u32 noalloc {
 
 // Clamp the world-space half-open span [lo, hi) to chunk origin `base` as local [0, 32) bounds.
 fn local_span(lo: i32, hi: i32, base: i32) -> (u64, u64) noalloc {
-    let a = if lo - base < 0 {
-        0i32
+    let origin: i64 = int.widen(base)
+    let offset_lo = (int.widen(lo) : i64) - origin
+    let offset_hi = (int.widen(hi) : i64) - origin
+    let a = if offset_lo < 0 {
+        0i64
     } else {
-        lo - base
+        offset_lo
     }
-    let b = if hi - base > 32 {
-        32i32
+    let b = if offset_hi > 32 {
+        32i64
     } else {
-        hi - base
+        offset_hi
     }
     (int.narrow(a), int.narrow(b))
 }
@@ -734,7 +737,7 @@ fn local_span(lo: i32, hi: i32, base: i32) -> (u64, u64) noalloc {
 /// True iff any voxel in the half-open box [min, max) is solid (missing chunks are air).
 /// Resolves each touched chunk once, skips empty 4^3 bricks through the L1 OR pyramid,
 /// and tests the remaining L0 Z-column words under one mask per brick layer.
-pub fn world_box_has_solid(w: World, min: VoxelCoord, max: VoxelCoord) -> bool {
+pub fn world_box_has_solid(w: World, min: VoxelCoord, max: VoxelCoord) -> bool noalloc {
     if min.x >= max.x || min.y >= max.y || min.z >= max.z {
         return false
     }
