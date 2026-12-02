@@ -26,38 +26,9 @@ pub type ChunkWireHeader: key + send + cross {
     homogeneous_mat: u8,
 }
 
-fn push_varint_u64(mut out: Bytes, v: u64) {
-    let mut x = v
-    loop {
-        let byte: u8 = int.truncate(x & 0x7Fu64)
-        x = x >> 7u64
-        if x != 0 {
-            list.push(mut out, byte | 0x80u8)
-        } else {
-            list.push(mut out, byte)
-            return
-        }
-    }
-}
-
-fn read_varint_u64(data: Bytes, at: u64, hi: u64) -> Result[(u64, u64), WireError] noalloc {
-    let mut pos = at
-    let mut shift: u64 = 0
-    let mut val: u64 = 0
-    loop {
-        if pos >= hi || shift >= 35 {
-            return Error(Truncated)
-        }
-        let b = data[pos]
-        pos += 1
-        let part: u64 = int.widen(b & 0x7Fu8)
-        val = val | (part << shift)
-        if (b & 0x80u8) == 0 {
-            return Ok((val, pos))
-        }
-        shift += 7
-    }
-}
+// The run-length format allows up to five octets, including nonminimal encodings.
+const RUN_LENGTH: bitpack.VarintPolicy = bitpack.VarintPolicy(max_octets: 5,
+    max_value: 0x7ffffffffu64, minimal: false)
 
 fn chunk_mat_at_linear(c: Chunk, idx: u64) -> u8 noalloc {
     if c.homogeneous_mat == HOMO_AIR {
@@ -93,7 +64,8 @@ pub fn encode_chunk_rle(c: Chunk, use_base: bool, base: Chunk, mut out_rle: Byte
             run += 1
         }
         list.push(mut out_rle, v)
-        push_varint_u64(mut out_rle, run)
+        list.reserve(mut out_rle, result.unwrap(bitpack.uleb128_len(run, RUN_LENGTH)))
+        result.unwrap(bitpack.put_uleb128(mut out_rle, run, RUN_LENGTH))
         idx += run
     }
 }
@@ -109,24 +81,16 @@ pub fn decode_chunk_rle_into(
     base: Chunk,
     mut dst: Chunk,
 ) -> Result[(), WireError] noalloc {
-    if hi > list.len(rle_data) || lo > hi {
-        return Error(Truncated)
-    }
+    let mut reader = bitpack.cursor(rle_data, lo, hi) ?=> |_| Truncated
     if dst.homogeneous_mat != HOMO_MIXED || list.len(dst.occ_l0) != CHUNK_COLS || list.len(
         dst.materials) != CHUNK_VOXELS {
         return Error(LengthMismatch(list.len(dst.materials)))
     }
     list.fill_slice(mut dst.occ_l0, 0, CHUNK_COLS, 0)
-    let mut pos = lo
     let mut idx: u64 = 0
     while idx < CHUNK_VOXELS {
-        if pos >= hi {
-            return Error(Truncated)
-        }
-        let sym = rle_data[pos]
-        pos += 1
-        let (run, next_pos) = read_varint_u64(rle_data, pos, hi)?
-        pos = next_pos
+        let sym: u8 = bitpack.take_le(mut reader) ?=> |_| Truncated
+        let run = bitpack.take_uleb128(mut reader, RUN_LENGTH) ?=> |_| Truncated
         if run == 0 || idx + run > CHUNK_VOXELS {
             return Error(InvalidRun)
         }
@@ -146,6 +110,7 @@ pub fn decode_chunk_rle_into(
             idx += 1
         }
     }
+    let pos = bitpack.position(reader)
     if pos != hi {
         return Error(LengthMismatch(pos))
     }
@@ -190,15 +155,13 @@ pub fn encode_chunk_wire(
 
 /// Parse the 12-byte ChunkWireHeader from `wire_data`.
 pub fn parse_chunk_wire_header(wire_data: Bytes) -> Result[ChunkWireHeader, WireError] noalloc {
-    if list.len(wire_data) < WIRE_HEADER_BYTES {
-        return Error(Truncated)
-    }
-    let cx16: i16 = list.word_le(wire_data, 0)
-    let cy16: i16 = list.word_le(wire_data, 2)
-    let cz16: i16 = list.word_le(wire_data, 4)
-    let chunk_rev: u32 = list.word_le(wire_data, 6)
-    let flags = wire_data[10]
-    let homogeneous_mat = wire_data[11]
+    let mut r = bitpack.cursor(wire_data, 0, list.len(wire_data)) ?=> |_| Truncated
+    let cx16: i16 = bitpack.take_le(mut r) ?=> |_| Truncated
+    let cy16: i16 = bitpack.take_le(mut r) ?=> |_| Truncated
+    let cz16: i16 = bitpack.take_le(mut r) ?=> |_| Truncated
+    let chunk_rev: u32 = bitpack.take_le(mut r) ?=> |_| Truncated
+    let flags: u8 = bitpack.take_le(mut r) ?=> |_| Truncated
+    let homogeneous_mat: u8 = bitpack.take_le(mut r) ?=> |_| Truncated
     let is_xor_delta = (flags & WIRE_FLAG_XOR_DELTA) != 0
     let codec = (flags >> 1u8) & 7u8
     Ok(ChunkWireHeader(
