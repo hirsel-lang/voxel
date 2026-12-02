@@ -1,0 +1,783 @@
+// Binary greedy mesher with Simd[u64, 4] face culling and baked 4x2-bit AO,
+// writing Quad8 (8 B) and Quad4 (4 B) into Bytes in the exact layout of PROSPECT §3.
+// The entire hot path runs under `bound bytes 0` using a preallocated MesherScratch.
+const PAD_STRIDE: u64 = 34
+
+const PAD_COLS: u64 = 1156
+
+const FACE_MASK_WORDS: u64 = 6144
+
+const P_MASK_32: u64 = 0x00000001FFFFFFFE
+
+/// Reusable scratch arena for zero-allocation chunk meshing (`bound bytes 0`).
+pub type MesherScratch: send {
+    // 34 x 34 padded occupancy bitplane (bits 1..32 = interior z=0..31, bit 0 = z=-1, bit 33 = z=32).
+    pad_occ: List[u64],
+    // 6 x 32 x 32 face masks (bit 0..31 = interior coordinate along Z for dirs 0..5).
+    face_masks: List[u32],
+    // Transposed slice masks for +Z/-Z faces (32 slices x 32 rows of x-bits).
+    z_slice_masks: List[u32],
+    // Per-slice greedy merge keys: 32 x 32 = 1024 entries per active slice.
+    slice_keys: List[u32],
+    // Per-slice active bitmasks (32 rows of 32 bits).
+    slice_bits: List[u32],
+    // Per-slice AO keys for Quad8.
+    slice_ao: List[u8],
+}
+
+/// Packed mesh output for one chunk (all buffers preallocated and reused under `bound bytes 0`).
+pub type MeshOutput: send {
+    // Packed Quad8 (8 bytes each, 2 x u32 little-endian, PROSPECT §3).
+    quad8_bytes: Bytes,
+    // Packed Quad4 (4 bytes each, 1 x u32 little-endian, PROSPECT §3).
+    quad4_bytes: Bytes,
+    // Starting quad index per face bucket (0..5).
+    face_begin: Inline[u32, 6],
+    // Quad count per face bucket (0..5).
+    face_count: Inline[u32, 6],
+    // Tight per-face AABB min (x, y, z) x 6 = 18 bytes.
+    face_aabb_min: Inline[u8, 18],
+    // Tight per-face AABB max (x, y, z) x 6 = 18 bytes.
+    face_aabb_max: Inline[u8, 18],
+    // Exact total quad count.
+    quad_count: u32,
+}
+
+/// 26-neighbor occupancy snapshot passed into the mesher for exact cross-chunk culling & AO.
+/// Index = ((dy + 1) * 9) + ((dx + 1) * 3) + (dz + 1), center = 13.
+/// Each entry holds the slot index in `World` or `NO_NEIGHBOR`.
+pub const NO_NEIGHBOR: u64 = 0xFFFFFFFFFFFFFFFF
+
+pub type NeighborSlots: key + send + cross {
+    slots: Inline[u64, 27],
+}
+
+pub fn neighbor_index(dx: i32, dy: i32, dz: i32) -> u64 noalloc {
+    let ix: u64 = int.narrow(dx + 1)
+    let iy: u64 = int.narrow(dy + 1)
+    let iz: u64 = int.narrow(dz + 1)
+    iy * 9 + ix * 3 + iz
+}
+
+pub fn empty_neighbors() -> NeighborSlots noalloc {
+    NeighborSlots(slots: [NO_NEIGHBOR; 27])
+}
+
+/// Gather the 27-slot neighborhood around `coord` from `World` (zero allocation).
+pub fn gather_neighbors(w: World, coord: ChunkCoord) -> NeighborSlots {
+    let mut slots: Inline[u64, 27] =[NO_NEIGHBOR; 27]
+    let mut dy: i32 = -1
+    while dy <= 1 {
+        let mut dx: i32 = -1
+        while dx <= 1 {
+            let mut dz: i32 = -1
+            while dz <= 1 {
+                let nc = ChunkCoord(x: coord.x + dx, y: coord.y + dy, z: coord.z + dz)
+                if let Some(s) = world_chunk_slot(w, nc) {
+                    slots[neighbor_index(dx, dy, dz)] = s
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+    NeighborSlots(slots)
+}
+
+/// Allocate one reusable MesherScratch (once per worker).
+pub fn mesher_scratch_new() -> MesherScratch {
+    let mut pad_occ: List[u64] = list.with_capacity(PAD_COLS)
+    list.fill(mut pad_occ, PAD_COLS, 0)
+    let mut face_masks: List[u32] = list.with_capacity(FACE_MASK_WORDS)
+    list.fill(mut face_masks, FACE_MASK_WORDS, 0)
+    let mut z_slice_masks: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut z_slice_masks, CHUNK_COLS, 0)
+    let mut slice_keys: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut slice_keys, CHUNK_COLS, 0)
+    let mut slice_bits: List[u32] = list.with_capacity(32)
+    list.fill(mut slice_bits, 32, 0)
+    let mut slice_ao: List[u8] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut slice_ao, CHUNK_COLS, 0)
+    MesherScratch(
+        pad_occ: take pad_occ,
+        face_masks: take face_masks,
+        z_slice_masks: take z_slice_masks,
+        slice_keys: take slice_keys,
+        slice_bits: take slice_bits,
+        slice_ao: take slice_ao,
+    )
+}
+
+/// Allocate one reusable MeshOutput sized for up to `max_quads` quads (default 16384 covers worst-case 32^3).
+pub fn mesh_output_new(max_quads: u64) -> MeshOutput {
+    MeshOutput(
+        quad8_bytes: list.with_capacity(max_quads * 8),
+        quad4_bytes: list.with_capacity(max_quads * 4),
+        face_begin: [0; 6],
+        face_count: [0; 6],
+        face_aabb_min: [32; 18],
+        face_aabb_max: [0; 18],
+        quad_count: 0,
+    )
+}
+
+/// Pack Quad8 word 0 and word 1 in exact PROSPECT §3 bit layout.
+pub fn pack_quad8_word0(
+    x: u32,
+    y: u32,
+    z: u32,
+    w_m1: u32,
+    h_m1: u32,
+    normal_dir: u32,
+    dmg_tier: u32,
+    emissive: u32,
+) -> u32 noalloc {
+    (x & 31u32) | ((y & 31u32) << 5u32) | ((z & 31u32) << 10u32) | ((w_m1 & 31u32) << 15u32) |
+        ((h_m1 & 31u32) << 20u32) | ((normal_dir & 7u32) << 25u32) | ((dmg_tier & 3u32) << 28u32) |
+        ((emissive & 1u32) << 30u32)
+}
+
+pub fn pack_quad8_word1(ao_key: u32, mat_id: u32, sky_vis: u32, tint_id: u32) -> u32 noalloc {
+    (ao_key & 0xFFu32) | ((mat_id & 0xFFFu32) << 8u32) | ((sky_vis & 0xFu32) << 20u32) | ((tint_id &
+        0xFu32) << 24u32)
+}
+
+/// Pack Quad4 word in exact PROSPECT §3 bit layout.
+pub fn pack_quad4(x: u32, y: u32, z: u32, w_m1: u32, h_m1: u32, mat_lo: u32) -> u32 noalloc {
+    (x & 31u32) | ((y & 31u32) << 5u32) | ((z & 31u32) << 10u32) | ((w_m1 & 31u32) << 15u32) |
+        ((h_m1 & 31u32) << 20u32) | ((mat_lo & 0x7Fu32) << 25u32)
+}
+
+/// Corner AO rule (4-neighbor diagonal-gated, Veloren / Minecraft smooth AO).
+pub fn corner_ao(s1: u32, s2: u32, c: u32) -> u32 noalloc {
+    if s1 != 0 && s2 != 0 {
+        0
+    } else {
+        3u32 - (s1 + s2 + c)
+    }
+}
+
+fn slot_col_occ(w: World, slot: u64, x: u64, y: u64) -> u32 noalloc {
+    if slot == NO_NEIGHBOR {
+        return 0
+    }
+    chunk_col_occ(w.chunks[slot], x, y)
+}
+
+fn slot_bit_occ(w: World, slot: u64, x: u64, y: u64, z: u64) -> u64 noalloc {
+    if slot == NO_NEIGHBOR {
+        return 0
+    }
+    let col = chunk_col_occ(w.chunks[slot], x, y)
+    let bit32: u32 = (col >> (int.truncate(z) : u32)) & 1u32
+    let bit64: u64 = int.widen(bit32)
+    bit64
+}
+
+fn assemble_padded_isolated(c: Chunk, mut pad_occ: List[u64]) noalloc {
+    list.fill_slice(mut pad_occ, 0, PAD_COLS, 0)
+    // Interior 32x32 columns shifted << 1 so bit 1..32 holds z = 0..31.
+    for y in 0u64 .. 32u64 {
+        let dst_row = (y + 1) * PAD_STRIDE + 1
+        for x in 0u64 .. 32u64 {
+            let col: u64 = int.widen(chunk_col_occ(c, x, y))
+            pad_occ[dst_row + x] = col << 1
+        }
+    }
+}
+
+fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: List[u64]) noalloc {
+    assemble_padded_isolated(c, mut pad_occ)
+    let s_nz = nb.slots[neighbor_index(0, 0, -1)]
+    let s_pz = nb.slots[neighbor_index(0, 0, 1)]
+    let s_nx = nb.slots[neighbor_index(-1, 0, 0)]
+    let s_px = nb.slots[neighbor_index(1, 0, 0)]
+    let s_ny = nb.slots[neighbor_index(0, -1, 0)]
+    let s_py = nb.slots[neighbor_index(0, 1, 0)]
+    // Z-1 (bit 0) and Z+32 (bit 33) on interior columns.
+    if s_nz != NO_NEIGHBOR || s_pz != NO_NEIGHBOR {
+        for y in 0u64 .. 32u64 {
+            let dst_row = (y + 1) * PAD_STRIDE + 1
+            for x in 0u64 .. 32u64 {
+                let b_lo = slot_bit_occ(w, s_nz, x, y, 31)
+                let b_hi = slot_bit_occ(w, s_pz, x, y, 0) << 33
+                pad_occ[dst_row + x] = pad_occ[dst_row + x] | b_lo | b_hi
+            }
+        }
+    }
+    // X = -1 (px = 0) and X = 32 (px = 33) strips for y = 0..31.
+    let s_nx_nz = nb.slots[neighbor_index(-1, 0, -1)]
+    let s_nx_pz = nb.slots[neighbor_index(-1, 0, 1)]
+    let s_px_nz = nb.slots[neighbor_index(1, 0, -1)]
+    let s_px_pz = nb.slots[neighbor_index(1, 0, 1)]
+    for y in 0u64 .. 32u64 {
+        let dst_row = (y + 1) * PAD_STRIDE
+        let col_nx: u64 = int.widen(slot_col_occ(w, s_nx, 31, y))
+        let mut w_nx: u64 = col_nx << 1
+        w_nx = w_nx | slot_bit_occ(w, s_nx_nz, 31, y, 31) | (slot_bit_occ(w, s_nx_pz, 31, y, 0) <<
+            33)
+        pad_occ[dst_row] = w_nx
+        let col_px: u64 = int.widen(slot_col_occ(w, s_px, 0, y))
+        let mut w_px: u64 = col_px << 1
+        w_px = w_px | slot_bit_occ(w, s_px_nz, 0, y, 31) | (slot_bit_occ(w, s_px_pz, 0, y, 0) << 33)
+        pad_occ[dst_row + 33] = w_px
+    }
+    // Y = -1 (py = 0) and Y = 32 (py = 33) strips for x = 0..31.
+    let s_ny_nz = nb.slots[neighbor_index(0, -1, -1)]
+    let s_ny_pz = nb.slots[neighbor_index(0, -1, 1)]
+    let s_py_nz = nb.slots[neighbor_index(0, 1, -1)]
+    let s_py_pz = nb.slots[neighbor_index(0, 1, 1)]
+    for x in 0u64 .. 32u64 {
+        let col_ny: u64 = int.widen(slot_col_occ(w, s_ny, x, 31))
+        let mut w_ny: u64 = col_ny << 1
+        w_ny = w_ny | slot_bit_occ(w, s_ny_nz, x, 31, 31) | (slot_bit_occ(w, s_ny_pz, x, 31, 0) <<
+            33)
+        pad_occ[x + 1] = w_ny
+        let col_py: u64 = int.widen(slot_col_occ(w, s_py, x, 0))
+        let mut w_py: u64 = col_py << 1
+        w_py = w_py | slot_bit_occ(w, s_py_nz, x, 0, 31) | (slot_bit_occ(w, s_py_pz, x, 0, 0) << 33)
+        pad_occ[33 * PAD_STRIDE + x + 1] = w_py
+    }
+    // 4 edge/corner columns: (0,0), (33,0), (0,33), (33,33).
+    let corners: Inline[(i32, i32, u64, u64, u64, u64), 4] =[
+        (-1, -1, 0, 0, 31, 31),
+        (1, -1, 33, 0, 0, 31),
+        (-1, 1, 0, 33, 31, 0),
+        (1, 1, 33, 33, 0, 0),
+    ]
+    for ci in 0u64 .. 4u64 {
+        let (dx, dy, px, py, lx, ly) = corners[ci]
+        let sc = nb.slots[neighbor_index(dx, dy, 0)]
+        let sc_nz = nb.slots[neighbor_index(dx, dy, -1)]
+        let sc_pz = nb.slots[neighbor_index(dx, dy, 1)]
+        let col_c: u64 = int.widen(slot_col_occ(w, sc, lx, ly))
+        let mut cw: u64 = col_c << 1
+        cw = cw | slot_bit_occ(w, sc_nz, lx, ly, 31) | (slot_bit_occ(w, sc_pz, lx, ly, 0) << 33)
+        pad_occ[py * PAD_STRIDE + px] = cw
+    }
+}
+
+fn store_u32x4_from_u64x4(mut dst: List[u32], at: u64, v: Simd[u64, 4]) noalloc {
+    let mut tmp: Inline[u64, 4] =[0; 4]
+    inline.set_lanes(mut tmp, 0, v)
+    dst[at] = int.truncate(tmp[0])
+    dst[at + 1] = int.truncate(tmp[1])
+    dst[at + 2] = int.truncate(tmp[2])
+    dst[at + 3] = int.truncate(tmp[3])
+}
+
+// Step 2: SIMD 6-direction bitwise face culling (Simd[u64, 4], 256 iterations total).
+fn cull_faces_simd(pad_occ: List[u64], mut face_masks: List[u32]) noalloc {
+    let pmask: Simd[u64, 4] = simd.splat(P_MASK_32)
+    let mut y: u64 = 1
+    while y <= 32 {
+        let row = y * PAD_STRIDE
+        let f_row = (y - 1) << 5
+        let mut x: u64 = 1
+        while x <= 32 {
+            let cur: Simd[u64, 4] = list.lanes(pad_occ, row + x)
+            let solid: Simd[u64, 4] = cur & pmask
+            let py: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row + PAD_STRIDE + x)) >> 1u64
+            let ny: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row - PAD_STRIDE + x)) >> 1u64
+            let px: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row + x + 1)) >> 1u64
+            let nx: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row + x - 1)) >> 1u64
+            let pz: Simd[u64, 4] = (solid & ~(cur >> 1u64)) >> 1u64
+            let nz: Simd[u64, 4] = (solid & ~(cur << 1u64)) >> 1u64
+            let off = f_row | (x - 1)
+            store_u32x4_from_u64x4(mut face_masks, off, py)
+            store_u32x4_from_u64x4(mut face_masks, 1024 + off, ny)
+            store_u32x4_from_u64x4(mut face_masks, 2048 + off, px)
+            store_u32x4_from_u64x4(mut face_masks, 3072 + off, nx)
+            store_u32x4_from_u64x4(mut face_masks, 4096 + off, pz)
+            store_u32x4_from_u64x4(mut face_masks, 5120 + off, nz)
+            x += 4
+        }
+        y += 1
+    }
+}
+
+fn pad_bit(pad_occ: List[u64], px: u64, py: u64, pz: u64) -> u32 noalloc {
+    let shift: u64 = pz
+    int.truncate((pad_occ[py * PAD_STRIDE + px] >> shift) & 1u64)
+}
+
+// Compute 4x2-bit baked AO for a face at local (x, y, z) facing `dir`.
+// Tangent axes (U, V) per face:
+//   0:+Y, 1:-Y -> U = +Z, V = +X
+//   2:+X, 3:-X -> U = +Z, V = +Y
+//   4:+Z, 5:-Z -> U = +X, V = +Y
+fn compute_face_ao(pad_occ: List[u64], x: u64, y: u64, z: u64, dir: u8) -> u8 noalloc {
+    let mut ax = x + 1
+    let mut ay = y + 1
+    let mut az = z + 1
+    if dir == FACE_PY {
+        ay += 1
+    } else if dir == FACE_NY {
+        ay -= 1
+    } else if dir == FACE_PX {
+        ax += 1
+    } else if dir == FACE_NX {
+        ax -= 1
+    } else if dir == FACE_PZ {
+        az += 1
+    } else {
+        az -= 1
+    }
+    let mut u_m: u32 = 0
+    let mut u_p: u32 = 0
+    let mut v_m: u32 = 0
+    let mut v_p: u32 = 0
+    let mut c00: u32 = 0
+    let mut c10: u32 = 0
+    let mut c11: u32 = 0
+    let mut c01: u32 = 0
+    if dir == FACE_PY || dir == FACE_NY {
+        // U = Z, V = X
+        u_m = pad_bit(pad_occ, ax, ay, az - 1)
+        u_p = pad_bit(pad_occ, ax, ay, az + 1)
+        v_m = pad_bit(pad_occ, ax - 1, ay, az)
+        v_p = pad_bit(pad_occ, ax + 1, ay, az)
+        c00 = pad_bit(pad_occ, ax - 1, ay, az - 1)
+        c10 = pad_bit(pad_occ, ax - 1, ay, az + 1)
+        c11 = pad_bit(pad_occ, ax + 1, ay, az + 1)
+        c01 = pad_bit(pad_occ, ax + 1, ay, az - 1)
+    } else if dir == FACE_PX || dir == FACE_NX {
+        // U = Z, V = Y
+        u_m = pad_bit(pad_occ, ax, ay, az - 1)
+        u_p = pad_bit(pad_occ, ax, ay, az + 1)
+        v_m = pad_bit(pad_occ, ax, ay - 1, az)
+        v_p = pad_bit(pad_occ, ax, ay + 1, az)
+        c00 = pad_bit(pad_occ, ax, ay - 1, az - 1)
+        c10 = pad_bit(pad_occ, ax, ay - 1, az + 1)
+        c11 = pad_bit(pad_occ, ax, ay + 1, az + 1)
+        c01 = pad_bit(pad_occ, ax, ay + 1, az - 1)
+    } else {
+        // U = X, V = Y
+        u_m = pad_bit(pad_occ, ax - 1, ay, az)
+        u_p = pad_bit(pad_occ, ax + 1, ay, az)
+        v_m = pad_bit(pad_occ, ax, ay - 1, az)
+        v_p = pad_bit(pad_occ, ax, ay + 1, az)
+        c00 = pad_bit(pad_occ, ax - 1, ay - 1, az)
+        c10 = pad_bit(pad_occ, ax + 1, ay - 1, az)
+        c11 = pad_bit(pad_occ, ax + 1, ay + 1, az)
+        c01 = pad_bit(pad_occ, ax - 1, ay + 1, az)
+    }
+    let ao0 = corner_ao(u_m, v_m, c00)
+    let ao1 = corner_ao(u_p, v_m, c10)
+    let ao2 = corner_ao(u_p, v_p, c11)
+    let ao3 = corner_ao(u_m, v_p, c01)
+    int.truncate(ao0 | (ao1 << 2u32) | (ao2 << 4u32) | (ao3 << 6u32))
+}
+
+fn write_u32_le_within(mut out: Bytes, word: u32) -> bool noalloc {
+    let b0: u8 = int.truncate(word & 0xFFu32)
+    let b1: u8 = int.truncate((word >> 8u32) & 0xFFu32)
+    let b2: u8 = int.truncate((word >> 16u32) & 0xFFu32)
+    let b3: u8 = int.truncate((word >> 24u32) & 0xFFu32)
+    if list.len(out) + 4 > list.capacity(out) {
+        return false
+    }
+    let _ = list.push_within(mut out, b0)
+    let _ = list.push_within(mut out, b1)
+    let _ = list.push_within(mut out, b2)
+    let _ = list.push_within(mut out, b3)
+    true
+}
+
+fn update_face_aabb(mut out: MeshOutput, dir: u8, x0: u8, y0: u8, z0: u8, x1: u8, y1: u8,
+    z1: u8) noalloc {
+    let dir_u: u64 = int.widen(dir)
+    let base: u64 = dir_u * 3
+    if x0 < out.face_aabb_min[base] {
+        out.face_aabb_min[base] = x0
+    }
+    if y0 < out.face_aabb_min[base + 1] {
+        out.face_aabb_min[base + 1] = y0
+    }
+    if z0 < out.face_aabb_min[base + 2] {
+        out.face_aabb_min[base + 2] = z0
+    }
+    if x1 > out.face_aabb_max[base] {
+        out.face_aabb_max[base] = x1
+    }
+    if y1 > out.face_aabb_max[base + 1] {
+        out.face_aabb_max[base + 1] = y1
+    }
+    if z1 > out.face_aabb_max[base + 2] {
+        out.face_aabb_max[base + 2] = z1
+    }
+}
+
+fn emit_quad(
+    mut out: MeshOutput,
+    dir: u8,
+    s: u64,
+    u0: u64,
+    v0: u64,
+    w: u64,
+    h: u64,
+    mat_id: u32,
+    dmg_tier: u32,
+    ao_key: u8,
+    mats: MaterialTable,
+    emit_quad4: bool,
+) noalloc {
+    let mut qx: u64 = 0
+    let mut qy: u64 = 0
+    let mut qz: u64 = 0
+    let mut ex: u64 = 0
+    let mut ey: u64 = 0
+    let mut ez: u64 = 0
+    if dir == FACE_PY || dir == FACE_NY {
+        // s = y, v = x, u = z
+        qx = v0
+        qy = s
+        qz = u0
+        ex = v0 + h
+        ey = s + 1
+        ez = u0 + w
+    } else if dir == FACE_PX || dir == FACE_NX {
+        // s = x, v = y, u = z
+        qx = s
+        qy = v0
+        qz = u0
+        ex = s + 1
+        ey = v0 + h
+        ez = u0 + w
+    } else {
+        // s = z, v = y, u = x
+        qx = u0
+        qy = v0
+        qz = s
+        ex = u0 + w
+        ey = v0 + h
+        ez = s + 1
+    }
+    let mat_idx: u64 = int.widen(mat_id & 0xFFu32)
+    let em: u32 = if mats.emissive[mat_idx] {
+        1u32
+    } else {
+        0u32
+    }
+    let tint: u32 = int.widen(mats.tint_id[mat_idx])
+    let w0 = pack_quad8_word0(
+        int.truncate(qx),
+        int.truncate(qy),
+        int.truncate(qz),
+        int.truncate(w - 1),
+        int.truncate(h - 1),
+        int.widen(dir),
+        dmg_tier,
+        em,
+    )
+    let w1 = pack_quad8_word1(int.widen(ao_key), mat_id, 15u32, tint)
+    let ok0 = write_u32_le_within(mut out.quad8_bytes, w0)
+    let ok1 = write_u32_le_within(mut out.quad8_bytes, w1)
+    if !ok0 || !ok1 {
+        return
+    }
+    if emit_quad4 {
+        let q4 = pack_quad4(
+            int.truncate(qx),
+            int.truncate(qy),
+            int.truncate(qz),
+            int.truncate(w - 1),
+            int.truncate(h - 1),
+            mat_id & 0x7Fu32,
+        )
+        let _ = write_u32_le_within(mut out.quad4_bytes, q4)
+    }
+    update_face_aabb(
+        mut out,
+        dir,
+        int.truncate(qx),
+        int.truncate(qy),
+        int.truncate(qz),
+        int.truncate(ex),
+        int.truncate(ey),
+        int.truncate(ez),
+    )
+    out.quad_count += 1
+}
+
+// Greedy merge one 32x32 slice already populated in scratch.slice_bits/slice_keys/slice_ao.
+fn greedy_merge_slice(
+    dir: u8,
+    s: u64,
+    mut scratch: MesherScratch,
+    mats: MaterialTable,
+    emit_quad4: bool,
+    mut out: MeshOutput,
+) noalloc {
+    for v in 0u64 .. 32u64 {
+        let mut row_mask = scratch.slice_bits[v]
+        while row_mask != 0 {
+            let u0: u64 = int.widen(int.trailing_zeros(row_mask))
+            let row_off = v << 5
+            let key = scratch.slice_keys[row_off | u0]
+            let ao = scratch.slice_ao[row_off | u0]
+            let shifted = row_mask >> (int.truncate(u0) : u32)
+            let run_max: u64 = int.widen(int.trailing_zeros(~shifted))
+            let mut w: u64 = 1
+            while w < run_max && scratch.slice_keys[row_off | (u0 + w)] == key {
+                w += 1
+            }
+            let rect_mask: u32 = if w == 32 {
+                FULL_U32
+            } else {
+                ((1u32 << (int.truncate(w) : u32)) - 1u32) << (int.truncate(u0) : u32)
+            }
+            let mut h: u64 = 1
+            while v + h < 32 {
+                let nv = v + h
+                if (scratch.slice_bits[nv] & rect_mask) != rect_mask {
+                    break
+                }
+                let n_off = nv << 5
+                let mut same = true
+                for du in 0u64 .. w {
+                    if scratch.slice_keys[n_off | (u0 + du)] != key {
+                        same = false
+                        break
+                    }
+                }
+                if !same {
+                    break
+                }
+                h += 1
+            }
+            for dv in 0u64 .. h {
+                scratch.slice_bits[v + dv] = scratch.slice_bits[v + dv] & ~rect_mask
+            }
+            row_mask = scratch.slice_bits[v]
+            let mat_id = key & 0xFFu32
+            let dmg_tier = (key >> 8u32) & 3u32
+            emit_quad(mut out, dir, s, u0, v, w, h, mat_id, dmg_tier, ao, mats, emit_quad4)
+        }
+    }
+}
+
+// Run SIMD face culling + AO + greedy merging after `scratch.pad_occ` has been assembled.
+fn mesh_from_padded(
+    c: Chunk,
+    mats: MaterialTable,
+    emit_quad4: bool,
+    mut scratch: MesherScratch,
+    mut out: MeshOutput,
+) {
+    cull_faces_simd(scratch.pad_occ, mut scratch.face_masks)
+    let has_damage = list.len(c.damage_2b) > 0
+    // Faces 0 (+Y) and 1 (-Y): s = y, v = x, u = z.
+    for dir_u in 0u64 .. 2u64 {
+        let dir: u8 = int.truncate(dir_u)
+        out.face_begin[dir_u] = out.quad_count
+        let f_base = dir_u * 1024
+        for y in 0u64 .. 32u64 {
+            let mut any_bits: u32 = 0
+            let y_row = y << 5
+            for x in 0u64 .. 32u64 {
+                let m = scratch.face_masks[f_base + (y_row | x)]
+                scratch.slice_bits[x] = m
+                any_bits = any_bits | m
+            }
+            if any_bits == 0 {
+                continue
+            }
+            let py_air = if dir == FACE_PY {
+                y + 2
+            } else {
+                y
+            }
+            let air_row = py_air * PAD_STRIDE
+            for x in 0u64 .. 32u64 {
+                let mut m = scratch.slice_bits[x]
+                if m == 0 {
+                    continue
+                }
+                let px = x + 1
+                // Fast-path: check if all 8 tangent neighbor columns in the air plane are zero!
+                let col_c = scratch.pad_occ[air_row + px]
+                let col_l = scratch.pad_occ[air_row + px - 1]
+                let col_r = scratch.pad_occ[air_row + px + 1]
+                let occ_union = col_c | col_l | col_r
+                let x_off = x << 5
+                while m != 0 {
+                    let z: u64 = int.widen(int.trailing_zeros(m))
+                    let ao: u8 = if occ_union == 0 {
+                        0xFFu8
+                    } else {
+                        compute_face_ao(scratch.pad_occ, x, y, z, dir)
+                    }
+                    let mat_u: u32 = int.widen(chunk_material(c, x, y, z))
+                    let dmg_u: u32 = if has_damage {
+                        int.widen(chunk_damage(c, x, y, z))
+                    } else {
+                        0u32
+                    }
+                    let ao_u: u32 = int.widen(ao)
+                    scratch.slice_ao[x_off | z] = ao
+                    scratch.slice_keys[x_off | z] = mat_u | (dmg_u << 8u32) | (ao_u << 10u32)
+                    m = m & (m - 1)
+                }
+            }
+            greedy_merge_slice(dir, y, mut scratch, mats, emit_quad4, mut out)
+        }
+        out.face_count[dir_u] = out.quad_count - out.face_begin[dir_u]
+    }
+    // Faces 2 (+X) and 3 (-X): s = x, v = y, u = z.
+    for dir_u in 2u64 .. 4u64 {
+        let dir: u8 = int.truncate(dir_u)
+        out.face_begin[dir_u] = out.quad_count
+        let f_base = dir_u * 1024
+        for x in 0u64 .. 32u64 {
+            let mut any_bits: u32 = 0
+            for y in 0u64 .. 32u64 {
+                let m = scratch.face_masks[f_base + ((y << 5) | x)]
+                scratch.slice_bits[y] = m
+                any_bits = any_bits | m
+            }
+            if any_bits == 0 {
+                continue
+            }
+            let px_air = if dir == FACE_PX {
+                x + 2
+            } else {
+                x
+            }
+            for y in 0u64 .. 32u64 {
+                let mut m = scratch.slice_bits[y]
+                if m == 0 {
+                    continue
+                }
+                let py = y + 1
+                let col_c = scratch.pad_occ[py * PAD_STRIDE + px_air]
+                let col_d = scratch.pad_occ[(py - 1) * PAD_STRIDE + px_air]
+                let col_u = scratch.pad_occ[(py + 1) * PAD_STRIDE + px_air]
+                let occ_union = col_c | col_d | col_u
+                let y_off = y << 5
+                while m != 0 {
+                    let z: u64 = int.widen(int.trailing_zeros(m))
+                    let ao: u8 = if occ_union == 0 {
+                        0xFFu8
+                    } else {
+                        compute_face_ao(scratch.pad_occ, x, y, z, dir)
+                    }
+                    let mat_u: u32 = int.widen(chunk_material(c, x, y, z))
+                    let dmg_u: u32 = if has_damage {
+                        int.widen(chunk_damage(c, x, y, z))
+                    } else {
+                        0u32
+                    }
+                    let ao_u: u32 = int.widen(ao)
+                    scratch.slice_ao[y_off | z] = ao
+                    scratch.slice_keys[y_off | z] = mat_u | (dmg_u << 8u32) | (ao_u << 10u32)
+                    m = m & (m - 1)
+                }
+            }
+            greedy_merge_slice(dir, x, mut scratch, mats, emit_quad4, mut out)
+        }
+        out.face_count[dir_u] = out.quad_count - out.face_begin[dir_u]
+    }
+    // Faces 4 (+Z) and 5 (-Z): s = z, v = y, u = x.
+    for dir_u in 4u64 .. 6u64 {
+        let dir: u8 = int.truncate(dir_u)
+        out.face_begin[dir_u] = out.quad_count
+        let f_base = dir_u * 1024
+        list.fill_slice(mut scratch.z_slice_masks, 0, CHUNK_COLS, 0)
+        let mut active_z_mask: u32 = 0
+        for y in 0u64 .. 32u64 {
+            let y_row = y << 5
+            for x in 0u64 .. 32u64 {
+                let mut m = scratch.face_masks[f_base + (y_row | x)]
+                if m == 0 {
+                    continue
+                }
+                active_z_mask = active_z_mask | m
+                let x_bit: u32 = 1u32 << (int.truncate(x) : u32)
+                while m != 0 {
+                    let z: u64 = int.widen(int.trailing_zeros(m))
+                    let idx = (z << 5) | y
+                    scratch.z_slice_masks[idx] = scratch.z_slice_masks[idx] | x_bit
+                    m = m & (m - 1)
+                }
+            }
+        }
+        while active_z_mask != 0 {
+            let z: u64 = int.widen(int.trailing_zeros(active_z_mask))
+            active_z_mask = active_z_mask & (active_z_mask - 1)
+            let z_off = z << 5
+            for y in 0u64 .. 32u64 {
+                let mut m = scratch.z_slice_masks[z_off | y]
+                scratch.slice_bits[y] = m
+                if m == 0 {
+                    continue
+                }
+                let y_off = y << 5
+                while m != 0 {
+                    let x: u64 = int.widen(int.trailing_zeros(m))
+                    let ao = compute_face_ao(scratch.pad_occ, x, y, z, dir)
+                    let mat_u: u32 = int.widen(chunk_material(c, x, y, z))
+                    let dmg_u: u32 = if has_damage {
+                        int.widen(chunk_damage(c, x, y, z))
+                    } else {
+                        0u32
+                    }
+                    let ao_u: u32 = int.widen(ao)
+                    scratch.slice_ao[y_off | x] = ao
+                    scratch.slice_keys[y_off | x] = mat_u | (dmg_u << 8u32) | (ao_u << 10u32)
+                    m = m & (m - 1)
+                }
+            }
+            greedy_merge_slice(dir, z, mut scratch, mats, emit_quad4, mut out)
+        }
+        out.face_count[dir_u] = out.quad_count - out.face_begin[dir_u]
+    }
+}
+
+fn reset_mesh_output(mut out: MeshOutput) {
+    list.clear(mut out.quad8_bytes)
+    list.clear(mut out.quad4_bytes)
+    out.face_begin =[0; 6]
+    out.face_count =[0; 6]
+    out.face_aabb_min =[32; 18]
+    out.face_aabb_max =[0; 18]
+    out.quad_count = 0
+}
+
+/// Mesh an isolated single chunk (air outside boundaries) under `bound bytes 0`.
+pub fn mesh_chunk(
+    c: Chunk,
+    mats: MaterialTable,
+    emit_quad4: bool,
+    mut scratch: MesherScratch,
+    mut out: MeshOutput,
+) {
+    reset_mesh_output(mut out)
+    if c.homogeneous_mat == HOMO_AIR || c.occ_l2 == 0 {
+        return
+    }
+    assemble_padded_isolated(c, mut scratch.pad_occ)
+    mesh_from_padded(c, mats, emit_quad4, mut scratch, mut out)
+}
+
+/// Mesh a chunk inside a World with exact 26-neighbor boundary culling and AO under `bound bytes 0`.
+pub fn mesh_world_chunk(
+    w: World,
+    coord: ChunkCoord,
+    mats: MaterialTable,
+    emit_quad4: bool,
+    mut scratch: MesherScratch,
+    mut out: MeshOutput,
+) {
+    reset_mesh_output(mut out)
+    if let Some(slot) = world_chunk_slot(w, coord) {
+        let c = w.chunks[slot]
+        if c.homogeneous_mat == HOMO_AIR || c.occ_l2 == 0 {
+            return
+        }
+        let nb = gather_neighbors(w, coord)
+        assemble_padded_world(c, w, nb, mut scratch.pad_occ)
+        mesh_from_padded(c, mats, emit_quad4, mut scratch, mut out)
+    }
+}

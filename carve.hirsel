@@ -1,0 +1,399 @@
+// Carve and edit commands: 12-byte wire-compatible VoxelCarveCmd and DebrisSpawnCmd,
+// plus zero-alloc sphere/box/voxel/brick carves that replay identically across ISAs.
+pub const CMD_SPHERE_CARVE: u8 = 1
+
+pub const CMD_BRICK_CLEAR: u8 = 2
+
+pub const CMD_BOX_CARVE: u8 = 3
+
+pub const CMD_VOXEL_SET: u8 = 4
+
+/// Fixed 12-byte deterministic carve / edit command (PROSPECT §4).
+/// - op == CMD_SPHERE_CARVE (1): radius = param, center = (x, y, z).
+/// - op == CMD_BRICK_CLEAR  (2): chunk = (x, y, z), brick_idx = param | ((flags & 1) << 8).
+/// - op == CMD_BOX_CARVE    (3): min corner = (x, y, z), size = (param, flags & 0xFF, (flags >> 8) & 0xFF).
+/// - op == CMD_VOXEL_SET    (4): pos = (x, y, z), material = param.
+pub type VoxelCarveCmd: key + send + cross + codec {
+    op: u8,
+    param: u8,
+    flags: u16,
+    x: i16,
+    y: i16,
+    z: i16,
+    seq: u16,
+}
+
+/// Fixed 12-byte deterministic debris spawn command emitted on structural collapse (PROSPECT §4).
+pub type DebrisSpawnCmd: key + send + cross + codec {
+    cluster_id: u32,
+    x: i16,
+    y: i16,
+    z: i16,
+    vel_packed: u16,
+}
+
+pub fn make_sphere_carve_cmd(x: i16, y: i16, z: i16, radius: u8, seq: u16) ->
+    VoxelCarveCmd noalloc {
+    VoxelCarveCmd(op: CMD_SPHERE_CARVE, param: radius, flags: 0, x, y, z, seq)
+}
+
+pub fn make_brick_clear_cmd(cx: i16, cy: i16, cz: i16, brick_idx: u16, seq: u16) ->
+    VoxelCarveCmd noalloc {
+    let param: u8 = int.truncate(brick_idx & 0xFFu16)
+    let flags: u16 = (brick_idx >> 8u16) & 1u16
+    VoxelCarveCmd(op: CMD_BRICK_CLEAR, param, flags, x: cx, y: cy, z: cz, seq)
+}
+
+pub fn make_box_carve_cmd(x: i16, y: i16, z: i16, dx: u8, dy: u8, dz: u8, seq: u16) ->
+    VoxelCarveCmd noalloc {
+    let dy16: u16 = int.widen(dy)
+    let dz16: u16 = int.widen(dz)
+    let flags: u16 = dy16 | (dz16 << 8u16)
+    VoxelCarveCmd(op: CMD_BOX_CARVE, param: dx, flags, x, y, z, seq)
+}
+
+pub fn make_voxel_set_cmd(x: i16, y: i16, z: i16, mat: u8, seq: u16) -> VoxelCarveCmd noalloc {
+    VoxelCarveCmd(op: CMD_VOXEL_SET, param: mat, flags: 0, x, y, z, seq)
+}
+
+/// Carve a sphere of radius `radius` centered at local (cx, cy, cz) inside an already-materialized chunk.
+/// Pure integer math (`dx^2 + dy^2 + dz^2 <= r^2`), zero allocations (runs under `bound bytes 0`).
+/// Returns the number of solid voxels removed.
+pub fn carve_sphere_chunk(mut c: Chunk, cx: i32, cy: i32, cz: i32, radius: i32) -> u32 noalloc {
+    if radius < 0 || c.homogeneous_mat == HOMO_AIR || c.homogeneous_mat != HOMO_MIXED {
+        return 0
+    }
+    let x0_i = if cx - radius < 0 {
+        0i32
+    } else {
+        cx - radius
+    }
+    let x1_i = if cx + radius > 31 {
+        31i32
+    } else {
+        cx + radius
+    }
+    let y0_i = if cy - radius < 0 {
+        0i32
+    } else {
+        cy - radius
+    }
+    let y1_i = if cy + radius > 31 {
+        31i32
+    } else {
+        cy + radius
+    }
+    let z0_i = if cz - radius < 0 {
+        0i32
+    } else {
+        cz - radius
+    }
+    let z1_i = if cz + radius > 31 {
+        31i32
+    } else {
+        cz + radius
+    }
+    if x0_i > x1_i || y0_i > y1_i || z0_i > z1_i {
+        return 0
+    }
+    let r64: i64 = int.widen(radius)
+    let r2: i64 = r64 * r64
+    let mut removed: u32 = 0
+    let mut dirty_bricks: Inline[u64, 8] =[0; 8]
+    let mut touched_boundary = false
+    let mut y = y0_i
+    while y <= y1_i {
+        let dy: i64 = int.widen(y - cy)
+        let dy2 = dy * dy
+        let yu: u64 = int.narrow(y)
+        let by = yu >> 2
+        let mut x = x0_i
+        while x <= x1_i {
+            let dx: i64 = int.widen(x - cx)
+            let dxy2 = dy2 + dx * dx
+            if dxy2 <= r2 {
+                let xu: u64 = int.narrow(x)
+                let col = col_index(xu, yu)
+                let old_col = c.occ_l0[col]
+                if old_col != 0 {
+                    let mut clear_mask: u32 = 0
+                    let mut z = z0_i
+                    while z <= z1_i {
+                        let dz: i64 = int.widen(z - cz)
+                        if dxy2 + dz * dz <= r2 {
+                            let zu: u64 = int.narrow(z)
+                            let bit: u32 = 1u32 << (int.truncate(zu) : u32)
+                            if (old_col & bit) != 0 {
+                                clear_mask = clear_mask | bit
+                                c.materials[mat_index(xu, yu, zu)] = MAT_AIR
+                                removed += 1
+                                let bz = zu >> 2
+                                dirty_bricks[bz] = dirty_bricks[bz] | (1u64 << ((by << 3) | (xu >>
+                                    2)))
+                                if xu == 0 || xu == 31 || yu == 0 || yu == 31 || zu == 0 || zu ==
+                                    31 {
+                                    touched_boundary = true
+                                }
+                            }
+                        }
+                        z += 1
+                    }
+                    if clear_mask != 0 {
+                        c.occ_l0[col] = old_col & ~clear_mask
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if removed > 0 {
+        for bz in 0u64 .. 8u64 {
+            let mut m = dirty_bricks[bz]
+            while m != 0 {
+                let idx: u64 = int.widen(int.trailing_zeros(m))
+                update_brick_mips(mut c, idx & 7, idx >> 3, bz)
+                m = m & (m - 1)
+            }
+        }
+        if touched_boundary {
+            recompute_solid_sides(mut c)
+        }
+        c.rev = int.wrapping_add(c.rev, 1)
+    }
+    removed
+}
+
+/// Carve an axis-aligned box [x0..x1) x [y0..y1) x [z0..z1) in local chunk coordinates
+/// inside an already-materialized chunk. Zero allocations.
+pub fn carve_box_chunk(mut c: Chunk, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) ->
+    u32 noalloc {
+    if c.homogeneous_mat == HOMO_AIR || c.homogeneous_mat != HOMO_MIXED {
+        return 0
+    }
+    let lx0 = if x0 < 0 {
+        0i32
+    } else {
+        x0
+    }
+    let lx1 = if x1 > 32 {
+        32i32
+    } else {
+        x1
+    }
+    let ly0 = if y0 < 0 {
+        0i32
+    } else {
+        y0
+    }
+    let ly1 = if y1 > 32 {
+        32i32
+    } else {
+        y1
+    }
+    let lz0 = if z0 < 0 {
+        0i32
+    } else {
+        z0
+    }
+    let lz1 = if z1 > 32 {
+        32i32
+    } else {
+        z1
+    }
+    if lx0 >= lx1 || ly0 >= ly1 || lz0 >= lz1 {
+        return 0
+    }
+    let z_lo: u32 = int.narrow(lz0)
+    let z_hi: u32 = int.narrow(lz1)
+    let width: u32 = z_hi - z_lo
+    let z_mask: u32 = if width == 32 {
+        FULL_U32
+    } else {
+        ((1u32 << width) - 1u32) << z_lo
+    }
+    let mut removed: u32 = 0
+    let mut dirty_bricks: Inline[u64, 8] =[0; 8]
+    let mut y = ly0
+    while y < ly1 {
+        let yu: u64 = int.narrow(y)
+        let by = yu >> 2
+        let mut x = lx0
+        while x < lx1 {
+            let xu: u64 = int.narrow(x)
+            let col = col_index(xu, yu)
+            let hit = c.occ_l0[col] & z_mask
+            if hit != 0 {
+                c.occ_l0[col] = c.occ_l0[col] & ~hit
+                let mut m = hit
+                while m != 0 {
+                    let zu: u64 = int.widen(int.trailing_zeros(m))
+                    c.materials[mat_index(xu, yu, zu)] = MAT_AIR
+                    removed += 1
+                    let bz = zu >> 2
+                    dirty_bricks[bz] = dirty_bricks[bz] | (1u64 << ((by << 3) | (xu >> 2)))
+                    m = m & (m - 1)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if removed > 0 {
+        for bz in 0u64 .. 8u64 {
+            let mut m = dirty_bricks[bz]
+            while m != 0 {
+                let idx: u64 = int.widen(int.trailing_zeros(m))
+                update_brick_mips(mut c, idx & 7, idx >> 3, bz)
+                m = m & (m - 1)
+            }
+        }
+        if lx0 == 0 || lx1 == 32 || ly0 == 0 || ly1 == 32 || lz0 == 0 || lz1 == 32 {
+            recompute_solid_sides(mut c)
+        }
+        c.rev = int.wrapping_add(c.rev, 1)
+    }
+    removed
+}
+
+/// Clear all solid voxels in brick (bx, by, bz) of a materialized chunk. Zero allocations.
+pub fn clear_brick_chunk(mut c: Chunk, bx: u64, by: u64, bz: u64) -> u32 noalloc {
+    let x0: i32 = int.narrow(bx << 2)
+    let y0: i32 = int.narrow(by << 2)
+    let z0: i32 = int.narrow(bz << 2)
+    carve_box_chunk(mut c, x0, y0, z0, x0 + 4, y0 + 4, z0 + 4)
+}
+
+/// Carve a sphere in World coordinates across all touched chunks.
+/// If every touched chunk is already materialized, allocates zero bytes.
+pub fn carve_sphere(mut w: World, cx: i32, cy: i32, cz: i32, radius: i32) -> u32 {
+    if radius < 0 {
+        return 0
+    }
+    let min_c = voxel_to_chunk(cx - radius, cy - radius, cz - radius)
+    let max_c = voxel_to_chunk(cx + radius, cy + radius, cz + radius)
+    let mut removed: u32 = 0
+    let mut cy_c = min_c.y
+    while cy_c <= max_c.y {
+        let mut cz_c = min_c.z
+        while cz_c <= max_c.z {
+            let mut cx_c = min_c.x
+            while cx_c <= max_c.x {
+                let coord = ChunkCoord(x: cx_c, y: cy_c, z: cz_c)
+                if let Some(slot) = world_chunk_slot(w, coord) {
+                    if w.chunks[slot].homogeneous_mat != HOMO_AIR {
+                        if w.chunks[slot].homogeneous_mat != HOMO_MIXED {
+                            chunk_materialize(mut w.chunks[slot])
+                        }
+                        removed += carve_sphere_chunk(
+                            mut w.chunks[slot],
+                            cx - (cx_c << 5i32),
+                            cy - (cy_c << 5i32),
+                            cz - (cz_c << 5i32),
+                            radius,
+                        )
+                    }
+                }
+                cx_c += 1
+            }
+            cz_c += 1
+        }
+        cy_c += 1
+    }
+    removed
+}
+
+/// Carve an axis-aligned box [x0..x1) x [y0..y1) x [z0..z1) in World coordinates.
+pub fn carve_box(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> u32 {
+    if x0 >= x1 || y0 >= y1 || z0 >= z1 {
+        return 0
+    }
+    let min_c = voxel_to_chunk(x0, y0, z0)
+    let max_c = voxel_to_chunk(x1 - 1, y1 - 1, z1 - 1)
+    let mut removed: u32 = 0
+    let mut cy_c = min_c.y
+    while cy_c <= max_c.y {
+        let mut cz_c = min_c.z
+        while cz_c <= max_c.z {
+            let mut cx_c = min_c.x
+            while cx_c <= max_c.x {
+                let coord = ChunkCoord(x: cx_c, y: cy_c, z: cz_c)
+                if let Some(slot) = world_chunk_slot(w, coord) {
+                    if w.chunks[slot].homogeneous_mat != HOMO_AIR {
+                        if w.chunks[slot].homogeneous_mat != HOMO_MIXED {
+                            chunk_materialize(mut w.chunks[slot])
+                        }
+                        let ox = cx_c << 5i32
+                        let oy = cy_c << 5i32
+                        let oz = cz_c << 5i32
+                        removed += carve_box_chunk(
+                            mut w.chunks[slot],
+                            x0 - ox,
+                            y0 - oy,
+                            z0 - oz,
+                            x1 - ox,
+                            y1 - oy,
+                            z1 - oz,
+                        )
+                    }
+                }
+                cx_c += 1
+            }
+            cz_c += 1
+        }
+        cy_c += 1
+    }
+    removed
+}
+
+/// Apply one deterministic 12-byte VoxelCarveCmd to the World.
+/// Returns the count of voxels changed.
+pub fn apply_carve_cmd(mut w: World, cmd: VoxelCarveCmd) -> u32 {
+    let x: i32 = int.widen(cmd.x)
+    let y: i32 = int.widen(cmd.y)
+    let z: i32 = int.widen(cmd.z)
+    if cmd.op == CMD_SPHERE_CARVE {
+        let r: i32 = int.widen(cmd.param)
+        return carve_sphere(mut w, x, y, z, r)
+    }
+    if cmd.op == CMD_BRICK_CLEAR {
+        let coord = ChunkCoord(x, y, z)
+        let lo_u: u64 = int.widen(cmd.param)
+        let hi_u: u64 = int.widen(cmd.flags & 1u16)
+        let brick_idx: u64 = lo_u | (hi_u << 8)
+        let bx = brick_idx & 7
+        let by = (brick_idx >> 3) & 7
+        let bz = (brick_idx >> 6) & 7
+        if let Some(slot) = world_chunk_slot(w, coord) {
+            if w.chunks[slot].homogeneous_mat != HOMO_AIR {
+                if w.chunks[slot].homogeneous_mat != HOMO_MIXED {
+                    chunk_materialize(mut w.chunks[slot])
+                }
+                return clear_brick_chunk(mut w.chunks[slot], bx, by, bz)
+            }
+        }
+        return 0
+    }
+    if cmd.op == CMD_BOX_CARVE {
+        let dx: i32 = int.widen(cmd.param)
+        let dy: i32 = int.widen(cmd.flags & 0xFFu16)
+        let dz: i32 = int.widen((cmd.flags >> 8u16) & 0xFFu16)
+        return carve_box(mut w, x, y, z, x + dx, y + dy, z + dz)
+    }
+    if cmd.op == CMD_VOXEL_SET {
+        if world_set_voxel(mut w, x, y, z, cmd.param) {
+            return 1
+        }
+        return 0
+    }
+    0
+}
+
+/// Replay a slice of deterministic carve commands in order.
+pub fn replay_carve_cmds(mut w: World, cmds: List[VoxelCarveCmd]) -> u32 {
+    let mut total: u32 = 0
+    for cmd in cmds {
+        total += apply_carve_cmd(mut w, cmd)
+    }
+    total
+}

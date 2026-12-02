@@ -1,0 +1,197 @@
+// V4 (mesh_chunk latency) and V5 (10-simultaneous-structure collapse tick) timing harness.
+const B_MAT_GROUND: u8 = 1
+
+const B_MAT_STONE: u8 = 2
+
+const B_MAT_MASONRY: u8 = 3
+
+const B_MAT_TIMBER: u8 = 4
+
+fn bench_materials() -> voxel.MaterialTable noalloc {
+    let mut m = voxel.material_table_new(10u8, 256u16)
+    voxel.material_set(mut m, B_MAT_GROUND, 24u8, true, 512u16, false, 0u8)
+    voxel.material_set(mut m, B_MAT_STONE, 14u8, false, 384u16, false, 1u8)
+    voxel.material_set(mut m, B_MAT_MASONRY, 10u8, false, 320u16, false, 2u8)
+    voxel.material_set(mut m, B_MAT_TIMBER, 6u8, false, 160u16, false, 3u8)
+    m
+}
+
+fn write_line(out: Stdout, s: String) waits {
+    let _ = result.unwrap(stdout.write(out, s))
+}
+
+fn build_terrain_chunk() -> voxel.Chunk {
+    let mut c = voxel.chunk_mixed_empty()
+    for x in 0u64 .. 32u64 {
+        for z in 0u64 .. 32u64 {
+            let h = 12 + ((x * 3 + z * 5) % 9)
+            for y in 0u64 .. h {
+                let m = if y == 0 {
+                    B_MAT_GROUND
+                } else if y + 1 == h {
+                    B_MAT_TIMBER
+                } else {
+                    B_MAT_STONE
+                }
+                let _ = voxel.chunk_set_voxel(mut c, x, y, z, m)
+            }
+        }
+    }
+    take c
+}
+
+fn build_structure_chunk() -> voxel.Chunk {
+    let mut c = voxel.chunk_mixed_empty()
+    for y in 0u64 .. 28u64 {
+        for x in 2u64 .. 30u64 {
+            for z in 2u64 .. 30u64 {
+                let is_floor = y == 0 || y == 9 || y == 18 || y == 27
+                let is_wall = x == 2 || x == 29 || z == 2 || z == 29
+                let is_window = !is_floor && (y % 9 >= 3 && y % 9 <= 6) && ((x % 6 == 0) || (z %
+                    6 == 0))
+                if is_floor || (is_wall && !is_window) {
+                    let m = if y == 0 {
+                        B_MAT_GROUND
+                    } else if is_floor {
+                        B_MAT_STONE
+                    } else {
+                        B_MAT_MASONRY
+                    }
+                    let _ = voxel.chunk_set_voxel(mut c, x, y, z, m)
+                }
+            }
+        }
+    }
+    take c
+}
+
+fn build_crater_chunk() -> voxel.Chunk {
+    let mut c = build_structure_chunk()
+    let _ = voxel.carve_sphere_chunk(mut c, 10, 10, 10, 6)
+    let _ = voxel.carve_sphere_chunk(mut c, 22, 14, 18, 5)
+    let _ = voxel.carve_sphere_chunk(mut c, 16, 20, 8, 4)
+    let _ = voxel.carve_sphere_chunk(mut c, 8, 22, 24, 5)
+    take c
+}
+
+fn measure_mesh_chunk(clock: Clock, out: Stdout, label: String, c: voxel.Chunk,
+    mats: voxel.MaterialTable) waits {
+    let mut scratch = voxel.mesher_scratch_new()
+    let mut mout = voxel.mesh_output_new(16384)
+    for _ in 0u64 .. 10u64 {
+        voxel.mesh_chunk(c, mats, true, mut scratch, mut mout)
+    }
+    let samples: u64 = 101
+    let mut times: List[u64] = list.with_capacity(samples)
+    for _ in 0u64 .. samples {
+        let t0 = host.mono_ns(clock)
+        voxel.mesh_chunk(c, mats, true, mut scratch, mut mout)
+        let t1 = host.mono_ns(clock)
+        list.push(mut times, t1 - t0)
+    }
+    list.sort_ordered(mut times)
+    let med_ns = times[samples / 2]
+    let p99_ns = times[(samples * 99) / 100]
+    let med_us = med_ns / 1000
+    let p99_us = p99_ns / 1000
+    write_line(out,
+        "V4 \(label): quads=\(mout.quad_count) median=\(med_us)us (\(med_ns)ns) p99=\(p99_us)us (\(p99_ns)ns)\n")
+}
+
+fn build_v5_structure(mut w: voxel.World, ox: i32, oz: i32) {
+    let mut x = ox
+    while x < ox + 14 {
+        let mut z = oz
+        while z < oz + 14 {
+            let _ = voxel.world_set_voxel(mut w, x, 0, z, B_MAT_GROUND)
+            z += 1
+        }
+        x += 1
+    }
+    let mut y: i32 = 1
+    while y < 24 {
+        let mut wx = ox
+        while wx < ox + 14 {
+            let mut wz = oz
+            while wz < oz + 14 {
+                let on_edge = wx == ox || wx == ox + 13 || wz == oz || wz == oz + 13
+                let is_floor = y == 8 || y == 16 || y == 23
+                if on_edge || is_floor {
+                    let _ = voxel.world_set_voxel(mut w, wx, y, wz, B_MAT_STONE)
+                }
+                wz += 1
+            }
+            wx += 1
+        }
+        y += 1
+    }
+}
+
+fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable) waits {
+    let mut w = voxel.world_new()
+    for cx in 0i32 .. 5i32 {
+        for cz in 0i32 .. 2i32 {
+            let empty = voxel.chunk_mixed_empty()
+            let _ = voxel.world_set_chunk(mut w, voxel.ChunkCoord(x: cx, y: 0, z: cz), take empty)
+        }
+    }
+    for i in 0i32 .. 10i32 {
+        let bx = (i % 5) * 32 + 4
+        let bz = (i / 5) * 32 + 4
+        build_v5_structure(mut w, bx, bz)
+    }
+    let solver = voxel.collapse_solver_new(w, 0, 48u16, 32768, 4096, mats)
+    let mut out_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(8192)
+    let mut out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(2048)
+    let t_notify0 = host.mono_ns(clock)
+    for i in 0i32 .. 10i32 {
+        let bx = (i % 5) * 32 + 4
+        let bz = (i / 5) * 32 + 4
+        let _ = voxel.carve_box(mut w, bx, 1, bz, bx + 14, 4, bz + 14)
+        voxel.collapse_notify_box_carved(solver, w, bx, 1, bz, bx + 14, 4, bz + 14, mats)
+    }
+    let t_notify1 = host.mono_ns(clock)
+    let mut tick_times: List[u64] = list.new()
+    let mut total_cleared: u32 = 0
+    let mut total_debris: u32 = 0
+    let mut ticks: u32 = 0
+    loop {
+        ticks += 1
+        let t0 = host.mono_ns(clock)
+        let res = voxel.collapse_step(solver, mut w, 400000, 16u32, mut out_carves, mut out_debris)
+        let t1 = host.mono_ns(clock)
+        list.push(mut tick_times, t1 - t0)
+        total_cleared += res.cleared_voxels
+        total_debris += res.debris_clusters
+        if res.converged || ticks > 100u32 {
+            break
+        }
+    }
+    let mut sum_ns: u64 = 0
+    let mut max_ns: u64 = 0
+    for t in tick_times {
+        sum_ns += t
+        if t > max_ns {
+            max_ns = t
+        }
+    }
+    list.sort_ordered(mut tick_times)
+    let p99_ns = tick_times[(list.len(tick_times) * 99) / 100]
+    let notify_us = (t_notify1 - t_notify0) / 1000
+    let max_us = max_ns / 1000
+    let p99_us = p99_ns / 1000
+    let total_us = sum_ns / 1000
+    write_line(
+        out,
+        "V5 10-collapse: ticks=\(ticks) cleared_voxels=\(total_cleared) debris_clusters=\(total_debris) notify=\(notify_us)us tick_p99=\(p99_us)us tick_max=\(max_us)us total=\(total_us)us\n",
+    )
+}
+
+pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let mats = bench_materials()
+    measure_mesh_chunk(clock, out, "terrain", build_terrain_chunk(), mats)
+    measure_mesh_chunk(clock, out, "structure", build_structure_chunk(), mats)
+    measure_mesh_chunk(clock, out, "blast_crater", build_crater_chunk(), mats)
+    measure_v5_ten_collapses(clock, out, mats)
+    Ok(())
+}

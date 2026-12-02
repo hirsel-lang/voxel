@@ -1,0 +1,547 @@
+// Hierarchical Amanatides-Woo DDA with octant mirroring, bit-count skip,
+// exact 128-bit rational tie-breaking, and A1 OR-skip / AND-stop pyramids.
+pub const FP_SHIFT: u32 = 16
+
+pub const FP_ONE: i64 = 65536
+
+pub const FP_HALF: i64 = 32768
+
+/// Fixed-point 16.16 ray for deterministic cross-ISA traversal.
+/// P(t) = origin + (t / 65536) * dir.
+pub type RayFp: key + send + cross {
+    ox: i64,
+    oy: i64,
+    oz: i64,
+    dx: i64,
+    dy: i64,
+    dz: i64,
+    max_t_fp: u64,
+}
+
+/// DDA raycast hit record.
+pub type RayHit: key + send + cross {
+    hit: bool,
+    // Hit voxel world coordinates.
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    // Outward face normal hit (FACE_PY..FACE_NZ, or 6 if ray started inside solid).
+    face: u8,
+    // Hit voxel material (1..254).
+    mat: u8,
+    // Exact fixed-point 16.16 hit distance t_fp (clamped to max_t_fp on miss).
+    t_fp: u64,
+    // Number of DDA steps taken (diagnostic).
+    steps: u32,
+    // Whether the hit terminated early on an A1 AND-pyramid cell.
+    early_and_hit: bool,
+}
+
+pub const FACE_INSIDE: u8 = 6
+
+pub fn ray_fp_from_voxels(
+    ox_fp: i64,
+    oy_fp: i64,
+    oz_fp: i64,
+    dx_fp: i64,
+    dy_fp: i64,
+    dz_fp: i64,
+    max_t_fp: u64,
+) -> RayFp noalloc {
+    RayFp(ox: ox_fp, oy: oy_fp, oz: oz_fp, dx: dx_fp, dy: dy_fp, dz: dz_fp, max_t_fp)
+}
+
+fn f32_to_fp16_i64(x: f32) -> i64 noalloc {
+    let r: Result[i64, FloatError] = float.to_int(float.floor(float.widen(x) * 65536.0f64 + 0.5f64))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0,
+    }
+}
+
+/// Construct a deterministic fixed-point ray from f32 origin/direction and max distance.
+pub fn ray_fp_from_f32(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    max_dist: f32,
+) -> RayFp noalloc {
+    let mt: u64 = if float.le(max_dist, 0.0f32) {
+        0
+    } else {
+        let r: Result[u64, FloatError] = float.to_int(float.floor(float.widen(max_dist) *
+            65536.0f64 + 0.5f64))
+        match r {
+            Ok(v) => v,
+            Error(_) => 0,
+        }
+    }
+    RayFp(
+        ox: f32_to_fp16_i64(ox),
+        oy: f32_to_fp16_i64(oy),
+        oz: f32_to_fp16_i64(oz),
+        dx: f32_to_fp16_i64(dx),
+        dy: f32_to_fp16_i64(dy),
+        dz: f32_to_fp16_i64(dz),
+        max_t_fp: mt,
+    )
+}
+
+fn floor_div_fp(v: i64) -> i64 noalloc {
+    v >> 16i64
+}
+
+// Compare 128-bit unsigned products: (a0 * b0) <= (a1 * b1).
+fn mul_le_128(a0: u64, b0: u64, a1: u64, b1: u64) -> bool noalloc {
+    let (h0, l0) = int.mul_wide(a0, b0)
+    let (h1, l1) = int.mul_wide(a1, b1)
+    h0 < h1 || (h0 == h1 && l0 <= l1)
+}
+
+// Compare 128-bit unsigned products: (a0 * b0) < (a1 * b1).
+fn mul_lt_128(a0: u64, b0: u64, a1: u64, b1: u64) -> bool noalloc {
+    let (h0, l0) = int.mul_wide(a0, b0)
+    let (h1, l1) = int.mul_wide(a1, b1)
+    h0 < h1 || (h0 == h1 && l0 < l1)
+}
+
+// Compare rational t_a = num_a / d_a <= t_b = num_b / d_b (d == 0 means +INF).
+fn rat_le(num_a: u64, d_a: u64, num_b: u64, d_b: u64) -> bool noalloc {
+    if d_a == 0 {
+        return d_b == 0
+    }
+    if d_b == 0 {
+        return true
+    }
+    mul_le_128(num_a, d_b, num_b, d_a)
+}
+
+// Compare rational t_a = num_a / d_a < t_b = num_b / d_b (d == 0 means +INF).
+fn rat_lt(num_a: u64, d_a: u64, num_b: u64, d_b: u64) -> bool noalloc {
+    if d_a == 0 {
+        return false
+    }
+    if d_b == 0 {
+        return true
+    }
+    mul_lt_128(num_a, d_b, num_b, d_a)
+}
+
+// Check if rational t = num / d > max_t_fp / FP_ONE.
+fn rat_gt_max(num: u64, d: u64, max_t_fp: u64) -> bool noalloc {
+    if d == 0 {
+        return true
+    }
+    mul_lt_128(max_t_fp, d, num, 65536u64)
+}
+
+// Convert rational t = num / d into FP16 integer floor(num * 65536 / d).
+fn rat_to_fp(num: u64, d: u64, max_t_fp: u64) -> u64 noalloc {
+    if d == 0 {
+        return max_t_fp
+    }
+    // Binary search exact floor(num * 65536 / d) in [0 .. max_t_fp] if large,
+    // or direct u64 division when num < (1 << 48).
+    if num < 281474976710656u64 {
+        let val = (num << 16u64) / d
+        return if val > max_t_fp {
+            max_t_fp
+        } else {
+            val
+        }
+    }
+    let mut lo: u64 = 0
+    let mut hi: u64 = max_t_fp
+    while lo < hi {
+        let mid = lo + ((hi - lo + 1) >> 1)
+        if mul_le_128(mid, d, num, 65536u64) {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+fn plane_num(k: i64, orig: i64) -> u64 noalloc {
+    let p = k << 16i64
+    if p <= orig {
+        0u64
+    } else {
+        int.narrow(p - orig)
+    }
+}
+
+// Project coordinate along a non-winning axis when jumping to time T = num_win / d_win.
+// If `inclusive_tie` is true (higher priority axis), finds largest k in [cur .. hi] with t_a(k) <= T.
+// If `inclusive_tie` is false (lower priority axis), finds largest k in [cur .. hi] with t_a(k) < T.
+fn project_axis_coord(
+    cur: i64,
+    hi_bound: i64,
+    orig: i64,
+    d_a: u64,
+    num_win: u64,
+    d_win: u64,
+    inclusive_tie: bool,
+) -> i64 noalloc {
+    if d_a == 0 || cur >= hi_bound {
+        return cur
+    }
+    let mut lo = cur
+    let mut hi = hi_bound
+    while lo < hi {
+        let mid = lo + ((hi - lo + 1) >> 1)
+        let num_m = plane_num(mid, orig)
+        let ok = if inclusive_tie {
+            rat_le(num_m, d_a, num_win, d_win)
+        } else {
+            rat_lt(num_m, d_a, num_win, d_win)
+        }
+        if ok {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+fn miss_hit(max_t_fp: u64, steps: u32) -> RayHit noalloc {
+    RayHit(
+        hit: false,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        face: FACE_INSIDE,
+        mat: MAT_AIR,
+        t_fp: max_t_fp,
+        steps,
+        early_and_hit: false,
+    )
+}
+
+// Internal hierarchical DDA engine with octant mirroring and bit-count skip.
+// `visibility_mode`:
+//   - false (ballistic): skips on clear OR bit, stops early on AND bit (exact first voxel), descends to L0 otherwise.
+//   - true  (visibility/audio A1): skips on clear OR bit, stops early ONLY on AND bit, descends to L0 otherwise.
+fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode: bool) -> RayHit {
+    let mx: i64 = if ray.dx < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let my: i64 = if ray.dy < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let mz: i64 = if ray.dz < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    // Mirror ray into the positive octant (+X, +Y, +Z).
+    let ox: i64 = if mx != 0 {
+        -ray.ox
+    } else {
+        ray.ox
+    }
+    let oy: i64 = if my != 0 {
+        -ray.oy
+    } else {
+        ray.oy
+    }
+    let oz: i64 = if mz != 0 {
+        -ray.oz
+    } else {
+        ray.oz
+    }
+    let dx: u64 = if mx != 0 {
+        int.narrow(-ray.dx)
+    } else {
+        int.narrow(ray.dx)
+    }
+    let dy: u64 = if my != 0 {
+        int.narrow(-ray.dy)
+    } else {
+        int.narrow(ray.dy)
+    }
+    let dz: u64 = if mz != 0 {
+        int.narrow(-ray.dz)
+    } else {
+        int.narrow(ray.dz)
+    }
+    let mut vx_m: i64 = floor_div_fp(ox)
+    let mut vy_m: i64 = floor_div_fp(oy)
+    let mut vz_m: i64 = floor_div_fp(oz)
+    let mut entry_face_m: u8 = FACE_INSIDE
+    let mut cur_t_num: u64 = 0
+    let mut cur_t_den: u64 = 1
+    let mut steps: u32 = 0
+    let face_x_flip: u8 = if mx != 0 {
+        1u8
+    } else {
+        0u8
+    }
+    let face_y_flip: u8 = if my != 0 {
+        1u8
+    } else {
+        0u8
+    }
+    let face_z_flip: u8 = if mz != 0 {
+        1u8
+    } else {
+        0u8
+    }
+    // World bounds check: avoid infinite walk outside populated chunks.
+    let mut cached_coord = ChunkCoord(x: 0x7FFFFFFF, y: 0x7FFFFFFF, z: 0x7FFFFFFF)
+    let mut cached_slot: u64 = NO_NEIGHBOR
+    loop {
+        steps += 1
+        // Un-mirror voxel coordinate using branchless two's-complement XOR!
+        let wx: i32 = int.truncate(vx_m ^ mx)
+        let wy: i32 = int.truncate(vy_m ^ my)
+        let wz: i32 = int.truncate(vz_m ^ mz)
+        let ccoord = voxel_to_chunk(wx, wy, wz)
+        if ccoord != cached_coord {
+            cached_coord = ccoord
+            cached_slot = match world_chunk_slot(w, ccoord) {
+                Some(s) => s,
+                None => NO_NEIGHBOR,
+            }
+        }
+        let mut skip_size: i64 = 1
+        if cached_slot == NO_NEIGHBOR {
+            if hierarchical {
+                skip_size = 32
+            }
+        } else {
+            let chunk = w.chunks[cached_slot]
+            if chunk.homogeneous_mat == HOMO_AIR || chunk.occ_l2 == 0 {
+                if hierarchical {
+                    skip_size = 32
+                }
+            } else if chunk.homogeneous_mat != HOMO_MIXED {
+                // Homogeneous solid chunk: every voxel is solid (AND pyramid = all ones).
+                let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip, face_z_flip)
+                return RayHit(
+                    hit: true,
+                    vx: wx,
+                    vy: wy,
+                    vz: wz,
+                    face: out_face,
+                    mat: chunk.homogeneous_mat,
+                    t_fp: rat_to_fp(cur_t_num, cur_t_den, ray.max_t_fp),
+                    steps,
+                    early_and_hit: hierarchical,
+                )
+            } else {
+                let lx = local_mod32(wx)
+                let ly = local_mod32(wy)
+                let lz = local_mod32(wz)
+                if hierarchical {
+                    let ox_c = lx >> 4
+                    let oy_c = ly >> 4
+                    let oz_c = lz >> 4
+                    if !chunk_l2_or(chunk, ox_c, oy_c, oz_c) {
+                        // Bit-count skip: if no other octants in chunk are solid, skip whole 32^3 chunk;
+                        // otherwise skip this empty 16^3 octant.
+                        if int.count_ones(chunk.occ_l2) == 0u32 {
+                            skip_size = 32
+                        } else {
+                            skip_size = 16
+                        }
+                    } else if chunk_l2_and(chunk, ox_c, oy_c, oz_c) {
+                        // A1 AND pyramid hit at L2 (16^3): every voxel below is solid!
+                        let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
+                            face_z_flip)
+                        let mat = chunk_material(chunk, lx, ly, lz)
+                        return RayHit(
+                            hit: true,
+                            vx: wx,
+                            vy: wy,
+                            vz: wz,
+                            face: out_face,
+                            mat,
+                            t_fp: rat_to_fp(cur_t_num, cur_t_den, ray.max_t_fp),
+                            steps,
+                            early_and_hit: true,
+                        )
+                    } else {
+                        let bx = lx >> 2
+                        let by = ly >> 2
+                        let bz = lz >> 2
+                        if !chunk_l1_or(chunk, bx, by, bz) {
+                            // Bit-count skip at L1: inspect the 2x2x2 sub-octant brick mask via count_ones.
+                            let sub_x = bx & 6
+                            let sub_y = by & 6
+                            let sub_z = bz & 6
+                            let sub_mask = (3u64 << ((sub_y << 3) | sub_x)) | (3u64 << (((sub_y +
+                                1) << 3) | sub_x))
+                            let sub_or = (chunk.occ_l1[sub_z] | chunk.occ_l1[sub_z + 1]) & sub_mask
+                            if int.count_ones(sub_or) == 0u32 {
+                                skip_size = 8
+                            } else {
+                                skip_size = 4
+                            }
+                        } else if chunk_l1_and(chunk, bx, by, bz) {
+                            // A1 AND pyramid hit at L1 (4^3): every voxel below is solid!
+                            let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
+                                face_z_flip)
+                            let mat = chunk_material(chunk, lx, ly, lz)
+                            return RayHit(
+                                hit: true,
+                                vx: wx,
+                                vy: wy,
+                                vz: wz,
+                                face: out_face,
+                                mat,
+                                t_fp: rat_to_fp(cur_t_num, cur_t_den, ray.max_t_fp),
+                                steps,
+                                early_and_hit: true,
+                            )
+                        } else {
+                            // Partially solid brick (OR=1, AND=0): MUST descend to L0!
+                            let _ = visibility_mode
+                            if chunk_is_solid(chunk, lx, ly, lz) {
+                                let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
+                                    face_z_flip)
+                                let mat = chunk_material(chunk, lx, ly, lz)
+                                return RayHit(
+                                    hit: true,
+                                    vx: wx,
+                                    vy: wy,
+                                    vz: wz,
+                                    face: out_face,
+                                    mat,
+                                    t_fp: rat_to_fp(cur_t_num, cur_t_den, ray.max_t_fp),
+                                    steps,
+                                    early_and_hit: false,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // Brute-force voxel-by-voxel L0 check.
+                    if chunk_is_solid(chunk, lx, ly, lz) {
+                        let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
+                            face_z_flip)
+                        let mat = chunk_material(chunk, lx, ly, lz)
+                        return RayHit(
+                            hit: true,
+                            vx: wx,
+                            vy: wy,
+                            vz: wz,
+                            face: out_face,
+                            mat,
+                            t_fp: rat_to_fp(cur_t_num, cur_t_den, ray.max_t_fp),
+                            steps,
+                            early_and_hit: false,
+                        )
+                    }
+                }
+            }
+        }
+        if dx == 0 && dy == 0 && dz == 0 {
+            return miss_hit(ray.max_t_fp, steps)
+        }
+        // Advance to the exit boundary of the aligned `skip_size^3` cell in mirrored positive octant.
+        let align_mask = ~(skip_size - 1i64)
+        let cx = vx_m & align_mask
+        let cy = vy_m & align_mask
+        let cz = vz_m & align_mask
+        let nx_plane = cx + skip_size
+        let ny_plane = cy + skip_size
+        let nz_plane = cz + skip_size
+        let num_x = if dx == 0 {
+            0u64
+        } else {
+            plane_num(nx_plane, ox)
+        }
+        let num_y = if dy == 0 {
+            0u64
+        } else {
+            plane_num(ny_plane, oy)
+        }
+        let num_z = if dz == 0 {
+            0u64
+        } else {
+            plane_num(nz_plane, oz)
+        }
+        // Tie-break order: X <= Y <= Z (exact 128-bit rational comparison).
+        if dx != 0 && rat_le(num_x, dx, num_y, dy) && rat_le(num_x, dx, num_z, dz) {
+            if rat_gt_max(num_x, dx, ray.max_t_fp) {
+                return miss_hit(ray.max_t_fp, steps)
+            }
+            if skip_size > 1 {
+                vy_m = project_axis_coord(vy_m, cy + skip_size - 1, oy, dy, num_x, dx, false)
+                vz_m = project_axis_coord(vz_m, cz + skip_size - 1, oz, dz, num_x, dx, false)
+            }
+            vx_m = nx_plane
+            entry_face_m = FACE_NX
+            cur_t_num = num_x
+            cur_t_den = dx
+        } else if dy != 0 && rat_le(num_y, dy, num_z, dz) {
+            if rat_gt_max(num_y, dy, ray.max_t_fp) {
+                return miss_hit(ray.max_t_fp, steps)
+            }
+            if skip_size > 1 {
+                vx_m = project_axis_coord(vx_m, cx + skip_size - 1, ox, dx, num_y, dy, true)
+                vz_m = project_axis_coord(vz_m, cz + skip_size - 1, oz, dz, num_y, dy, false)
+            }
+            vy_m = ny_plane
+            entry_face_m = FACE_NY
+            cur_t_num = num_y
+            cur_t_den = dy
+        } else {
+            if rat_gt_max(num_z, dz, ray.max_t_fp) {
+                return miss_hit(ray.max_t_fp, steps)
+            }
+            if skip_size > 1 {
+                vx_m = project_axis_coord(vx_m, cx + skip_size - 1, ox, dx, num_z, dz, true)
+                vy_m = project_axis_coord(vy_m, cy + skip_size - 1, oy, dy, num_z, dz, true)
+            }
+            vz_m = nz_plane
+            entry_face_m = FACE_NZ
+            cur_t_num = num_z
+            cur_t_den = dz
+        }
+    }
+}
+
+fn unmirror_face(face_m: u8, fx: u8, fy: u8, fz: u8) -> u8 noalloc {
+    if face_m == FACE_NX {
+        FACE_NX ^ fx
+    } else if face_m == FACE_NY {
+        FACE_NY ^ fy
+    } else if face_m == FACE_NZ {
+        FACE_NZ ^ fz
+    } else {
+        face_m
+    }
+}
+
+/// Hierarchical ballistic DDA raycast (skips empty regions on clear OR bit, hits early on AND bit).
+/// Allocates zero bytes (runs under `bound bytes 0`).
+pub fn dda_raycast_ballistic(w: World, ray: RayFp) -> RayHit {
+    dda_trace_internal(w, ray, true, false)
+}
+
+/// Hierarchical A1 visibility raycast: skips on clear OR bit, stops early ONLY on an AND bit,
+/// and descends to L0 otherwise. Never reports blocked when L0 walk is clear.
+pub fn dda_raycast_visibility(w: World, ray: RayFp) -> RayHit {
+    dda_trace_internal(w, ray, true, true)
+}
+
+/// Exact visibility predicate: true iff the ray from A to B is unobstructed (clear line of sight).
+pub fn dda_line_of_sight(w: World, ray: RayFp) -> bool {
+    !dda_raycast_visibility(w, ray).hit
+}
+
+/// Plain voxel-by-voxel L0 DDA walk (independent reference oracle for Laws V2 and A1).
+pub fn dda_raycast_bruteforce_l0(w: World, ray: RayFp) -> RayHit {
+    dda_trace_internal(w, ray, false, false)
+}

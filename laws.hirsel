@@ -1,0 +1,1513 @@
+// Laws for hirsel.ai/voxel.
+// Each law names the bug class it catches and checks against an independent oracle.
+// Test-only material ids (the library itself defines only MAT_AIR = 0 and MaterialTable).
+const TEST_MAT_GROUND: u8 = 1
+
+const TEST_MAT_STONE: u8 = 2
+
+const TEST_MAT_MASONRY: u8 = 3
+
+const TEST_MAT_TIMBER: u8 = 4
+
+const TEST_MAT_METAL: u8 = 5
+
+const TEST_MAT_PANE: u8 = 6
+
+fn test_materials() -> MaterialTable noalloc {
+    let mut m = material_table_new(10u8, 256u16)
+    material_set(mut m, TEST_MAT_GROUND, 24u8, true, 512u16, false, 0u8)
+    material_set(mut m, TEST_MAT_STONE, 14u8, false, 384u16, false, 1u8)
+    material_set(mut m, TEST_MAT_MASONRY, 10u8, false, 320u16, false, 2u8)
+    material_set(mut m, TEST_MAT_TIMBER, 6u8, false, 160u16, false, 3u8)
+    material_set(mut m, TEST_MAT_METAL, 24u8, false, 448u16, false, 4u8)
+    material_set(mut m, TEST_MAT_PANE, 4u8, false, 64u16, false, 5u8)
+    m
+}
+
+// Deterministic xorshift64* PRNG for reproducible test scenes and ray sweeps.
+fn prng_next(mut state: u64) -> u64 noalloc {
+    let mut x = state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    int.wrapping_mul(x, 2685821657736338717u64)
+}
+
+fn hex_nibble(v: u8) -> u8 noalloc {
+    if v < 10u8 {
+        b'0' + v
+    } else {
+        b'a' + (v - 10u8)
+    }
+}
+
+fn digest_to_hex(d: Inline[u8, 32]) -> String {
+    let mut out: Bytes = list.with_capacity(64)
+    for i in 0u64 .. 32u64 {
+        let b = d[i]
+        list.push(mut out, hex_nibble(b >> 4u8))
+        list.push(mut out, hex_nibble(b & 0xFu8))
+    }
+    match string.from_utf8(take out) {
+        Ok(s) => s,
+        Error(_) => "",
+    }
+}
+
+fn add_mixed_chunk(mut w: World, coord: ChunkCoord) {
+    let c = chunk_mixed_empty()
+    let _ = world_set_chunk(mut w, coord, take c)
+}
+
+fn add_solid_chunk(mut w: World, coord: ChunkCoord, mat: u8) {
+    let c = chunk_solid(mat)
+    let _ = world_set_chunk(mut w, coord, take c)
+}
+
+fn add_air_chunk(mut w: World, coord: ChunkCoord) {
+    let c = chunk_air()
+    let _ = world_set_chunk(mut w, coord, take c)
+}
+
+// --- Independent oracles ---
+fn oracle_solid_isolated(c: Chunk, ix: i32, iy: i32, iz: i32) -> bool noalloc {
+    if ix >= 0 && ix < 32 && iy >= 0 && iy < 32 && iz >= 0 && iz < 32 {
+        return chunk_is_solid(c, int.narrow(ix), int.narrow(iy), int.narrow(iz))
+    }
+    false
+}
+
+fn oracle_solid_world(w: World, coord: ChunkCoord, ix: i32, iy: i32, iz: i32) -> bool {
+    world_is_solid(w, (coord.x << 5i32) + ix, (coord.y << 5i32) + iy, (coord.z << 5i32) + iz)
+}
+
+fn oracle_solid_at(c: Chunk, use_world: bool, w: World, coord: ChunkCoord, ix: i32, iy: i32,
+    iz: i32) -> bool {
+    if use_world {
+        oracle_solid_world(w, coord, ix, iy, iz)
+    } else {
+        oracle_solid_isolated(c, ix, iy, iz)
+    }
+}
+
+fn oracle_face_ao(
+    c: Chunk,
+    use_world: bool,
+    w: World,
+    coord: ChunkCoord,
+    x: i32,
+    y: i32,
+    z: i32,
+    dir: u8,
+) -> u8 {
+    let mut ax = x
+    let mut ay = y
+    let mut az = z
+    if dir == FACE_PY {
+        ay += 1
+    } else if dir == FACE_NY {
+        ay -= 1
+    } else if dir == FACE_PX {
+        ax += 1
+    } else if dir == FACE_NX {
+        ax -= 1
+    } else if dir == FACE_PZ {
+        az += 1
+    } else {
+        az -= 1
+    }
+    let mut u_m: u32 = 0
+    let mut u_p: u32 = 0
+    let mut v_m: u32 = 0
+    let mut v_p: u32 = 0
+    let mut c00: u32 = 0
+    let mut c10: u32 = 0
+    let mut c11: u32 = 0
+    let mut c01: u32 = 0
+    if dir == FACE_PY || dir == FACE_NY {
+        u_m = if oracle_solid_at(c, use_world, w, coord, ax, ay, az - 1) {
+            1u32
+        } else {
+            0u32
+        }
+        u_p = if oracle_solid_at(c, use_world, w, coord, ax, ay, az + 1) {
+            1u32
+        } else {
+            0u32
+        }
+        v_m = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az) {
+            1u32
+        } else {
+            0u32
+        }
+        v_p = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az) {
+            1u32
+        } else {
+            0u32
+        }
+        c00 = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az - 1) {
+            1u32
+        } else {
+            0u32
+        }
+        c10 = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az + 1) {
+            1u32
+        } else {
+            0u32
+        }
+        c11 = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az + 1) {
+            1u32
+        } else {
+            0u32
+        }
+        c01 = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az - 1) {
+            1u32
+        } else {
+            0u32
+        }
+    } else if dir == FACE_PX || dir == FACE_NX {
+        u_m = if oracle_solid_at(c, use_world, w, coord, ax, ay, az - 1) {
+            1u32
+        } else {
+            0u32
+        }
+        u_p = if oracle_solid_at(c, use_world, w, coord, ax, ay, az + 1) {
+            1u32
+        } else {
+            0u32
+        }
+        v_m = if oracle_solid_at(c, use_world, w, coord, ax, ay - 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+        v_p = if oracle_solid_at(c, use_world, w, coord, ax, ay + 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+        c00 = if oracle_solid_at(c, use_world, w, coord, ax, ay - 1, az - 1) {
+            1u32
+        } else {
+            0u32
+        }
+        c10 = if oracle_solid_at(c, use_world, w, coord, ax, ay - 1, az + 1) {
+            1u32
+        } else {
+            0u32
+        }
+        c11 = if oracle_solid_at(c, use_world, w, coord, ax, ay + 1, az + 1) {
+            1u32
+        } else {
+            0u32
+        }
+        c01 = if oracle_solid_at(c, use_world, w, coord, ax, ay + 1, az - 1) {
+            1u32
+        } else {
+            0u32
+        }
+    } else {
+        u_m = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az) {
+            1u32
+        } else {
+            0u32
+        }
+        u_p = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az) {
+            1u32
+        } else {
+            0u32
+        }
+        v_m = if oracle_solid_at(c, use_world, w, coord, ax, ay - 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+        v_p = if oracle_solid_at(c, use_world, w, coord, ax, ay + 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+        c00 = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay - 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+        c10 = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay - 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+        c11 = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay + 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+        c01 = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay + 1, az) {
+            1u32
+        } else {
+            0u32
+        }
+    }
+    let ao0 = corner_ao(u_m, v_m, c00)
+    let ao1 = corner_ao(u_p, v_m, c10)
+    let ao2 = corner_ao(u_p, v_p, c11)
+    let ao3 = corner_ao(u_m, v_p, c01)
+    int.truncate(ao0 | (ao1 << 2u32) | (ao2 << 4u32) | (ao3 << 6u32))
+}
+
+fn verify_mesh_against_oracle(
+    c: Chunk,
+    use_world: bool,
+    w: World,
+    coord: ChunkCoord,
+    out: MeshOutput,
+) {
+    let qcount_u: u64 = int.widen(out.quad_count)
+    assert(list.len(out.quad8_bytes) == qcount_u * 8)
+    assert(list.len(out.quad4_bytes) == qcount_u * 4)
+    let mut expected: List[u32] = list.with_capacity(6144)
+    list.fill(mut expected, 6144, 0)
+    let mut raster: List[u32] = list.with_capacity(6144)
+    list.fill(mut raster, 6144, 0)
+    for y in 0u64 .. 32u64 {
+        for x in 0u64 .. 32u64 {
+            for z in 0u64 .. 32u64 {
+                if !chunk_is_solid(c, x, y, z) {
+                    continue
+                }
+                let ix: i32 = int.narrow(x)
+                let iy: i32 = int.narrow(y)
+                let iz: i32 = int.narrow(z)
+                let col = (y << 5) | x
+                let bit: u32 = 1u32 << (int.truncate(z) : u32)
+                if !oracle_solid_at(c, use_world, w, coord, ix, iy + 1, iz) {
+                    expected[col] = expected[col] | bit
+                }
+                if !oracle_solid_at(c, use_world, w, coord, ix, iy - 1, iz) {
+                    expected[1024 + col] = expected[1024 + col] | bit
+                }
+                if !oracle_solid_at(c, use_world, w, coord, ix + 1, iy, iz) {
+                    expected[2048 + col] = expected[2048 + col] | bit
+                }
+                if !oracle_solid_at(c, use_world, w, coord, ix - 1, iy, iz) {
+                    expected[3072 + col] = expected[3072 + col] | bit
+                }
+                if !oracle_solid_at(c, use_world, w, coord, ix, iy, iz + 1) {
+                    expected[4096 + col] = expected[4096 + col] | bit
+                }
+                if !oracle_solid_at(c, use_world, w, coord, ix, iy, iz - 1) {
+                    expected[5120 + col] = expected[5120 + col] | bit
+                }
+            }
+        }
+    }
+    let mut bucket_sum: u32 = 0
+    for d in 0u64 .. 6u64 {
+        assert(out.face_begin[d] == bucket_sum)
+        bucket_sum += out.face_count[d]
+    }
+    assert(bucket_sum == out.quad_count)
+    for qi in 0u64 .. qcount_u {
+        let w0: u32 = list.word_le(out.quad8_bytes, qi * 8)
+        let w1: u32 = list.word_le(out.quad8_bytes, qi * 8 + 4)
+        let q4: u32 = list.word_le(out.quad4_bytes, qi * 4)
+        let qx: u64 = int.widen(w0 & 31u32)
+        let qy: u64 = int.widen((w0 >> 5u32) & 31u32)
+        let qz: u64 = int.widen((w0 >> 10u32) & 31u32)
+        let qw: u64 = int.widen(((w0 >> 15u32) & 31u32) + 1u32)
+        let qh: u64 = int.widen(((w0 >> 20u32) & 31u32) + 1u32)
+        let dir: u8 = int.truncate((w0 >> 25u32) & 7u32)
+        let dmg: u8 = int.truncate((w0 >> 28u32) & 3u32)
+        let ao_key: u8 = int.truncate(w1 & 0xFFu32)
+        let mat_id: u8 = int.truncate((w1 >> 8u32) & 0xFFu32)
+        let mat_u32: u32 = int.widen(mat_id)
+        assert(dir < 6u8)
+        assert((q4 & 0x01FFFFFFu32) == (w0 & 0x01FFFFFFu32))
+        assert(((q4 >> 25u32) & 0x7Fu32) == (mat_u32 & 0x7Fu32))
+        let dir_u: u64 = int.widen(dir)
+        let f_base = dir_u * 1024
+        if dir == FACE_PY || dir == FACE_NY {
+            assert(qx + qh <= 32 && qz + qw <= 32)
+            for dv in 0u64 .. qh {
+                for du in 0u64 .. qw {
+                    let vx = qx + dv
+                    let vy = qy
+                    let vz = qz + du
+                    let idx = f_base + ((vy << 5) | vx)
+                    let bit: u32 = 1u32 << (int.truncate(vz) : u32)
+                    assert((raster[idx] & bit) == 0u32)
+                    raster[idx] = raster[idx] | bit
+                    assert(chunk_material(c, vx, vy, vz) == mat_id)
+                    assert(chunk_damage(c, vx, vy, vz) == dmg)
+                    let want_ao = oracle_face_ao(
+                        c,
+                        use_world,
+                        w,
+                        coord,
+                        int.narrow(vx),
+                        int.narrow(vy),
+                        int.narrow(vz),
+                        dir,
+                    )
+                    assert(ao_key == want_ao)
+                }
+            }
+        } else if dir == FACE_PX || dir == FACE_NX {
+            assert(qy + qh <= 32 && qz + qw <= 32)
+            for dv in 0u64 .. qh {
+                for du in 0u64 .. qw {
+                    let vx = qx
+                    let vy = qy + dv
+                    let vz = qz + du
+                    let idx = f_base + ((vy << 5) | vx)
+                    let bit: u32 = 1u32 << (int.truncate(vz) : u32)
+                    assert((raster[idx] & bit) == 0u32)
+                    raster[idx] = raster[idx] | bit
+                    assert(chunk_material(c, vx, vy, vz) == mat_id)
+                    assert(chunk_damage(c, vx, vy, vz) == dmg)
+                    let want_ao = oracle_face_ao(
+                        c,
+                        use_world,
+                        w,
+                        coord,
+                        int.narrow(vx),
+                        int.narrow(vy),
+                        int.narrow(vz),
+                        dir,
+                    )
+                    assert(ao_key == want_ao)
+                }
+            }
+        } else {
+            assert(qx + qw <= 32 && qy + qh <= 32)
+            for dv in 0u64 .. qh {
+                for du in 0u64 .. qw {
+                    let vx = qx + du
+                    let vy = qy + dv
+                    let vz = qz
+                    let idx = f_base + ((vy << 5) | vx)
+                    let bit: u32 = 1u32 << (int.truncate(vz) : u32)
+                    assert((raster[idx] & bit) == 0u32)
+                    raster[idx] = raster[idx] | bit
+                    assert(chunk_material(c, vx, vy, vz) == mat_id)
+                    assert(chunk_damage(c, vx, vy, vz) == dmg)
+                    let want_ao = oracle_face_ao(
+                        c,
+                        use_world,
+                        w,
+                        coord,
+                        int.narrow(vx),
+                        int.narrow(vy),
+                        int.narrow(vz),
+                        dir,
+                    )
+                    assert(ao_key == want_ao)
+                }
+            }
+        }
+    }
+    for i in 0u64 .. 6144u64 {
+        assert(raster[i] == expected[i])
+    }
+}
+
+fn verify_world_mesh_against_oracle(w: World, coord: ChunkCoord, out: MeshOutput) {
+    let slot = option.unwrap(world_chunk_slot(w, coord))
+    let mut copy_c = chunk_mixed_empty()
+    let mut rle: Bytes = list.with_capacity(65536)
+    let dummy = chunk_air()
+    encode_chunk_rle(w.chunks[slot], false, dummy, mut rle)
+    let _ = result.unwrap(decode_chunk_rle_into(rle, 0, list.len(rle), false, dummy, mut copy_c))
+    verify_mesh_against_oracle(copy_c, true, w, coord, out)
+}
+
+// Brute-force A3 oracle: plain 3D voxel BFS per face pair.
+fn oracle_air_connectivity(c: Chunk) -> u16 {
+    let mut vis: u16 = 0
+    let mut visited: List[u8] = list.with_capacity(CHUNK_VOXELS)
+    list.fill(mut visited, CHUNK_VOXELS, 0)
+    let mut queue: List[u16] = list.with_capacity(CHUNK_VOXELS)
+    for start_f_u in 0u64 .. 5u64 {
+        let start_f: u8 = int.truncate(start_f_u)
+        list.fill_slice(mut visited, 0, CHUNK_VOXELS, 0)
+        for sy in 0u64 .. 32u64 {
+            for sx in 0u64 .. 32u64 {
+                for sz in 0u64 .. 32u64 {
+                    let on_start = if start_f == FACE_PY {
+                        sy == 31
+                    } else if start_f == FACE_NY {
+                        sy == 0
+                    } else if start_f == FACE_PX {
+                        sx == 31
+                    } else if start_f == FACE_NX {
+                        sx == 0
+                    } else if start_f == FACE_PZ {
+                        sz == 31
+                    } else {
+                        sz == 0
+                    }
+                    if !on_start {
+                        continue
+                    }
+                    let sidx = (sy << 10) | (sx << 5) | sz
+                    if visited[sidx] != 0 || chunk_is_solid(c, sx, sy, sz) {
+                        continue
+                    }
+                    list.clear(mut queue)
+                    visited[sidx] = 1
+                    list.push(mut queue, int.truncate(sidx))
+                    let mut head: u64 = 0
+                    let mut reached: u8 = 0
+                    while head < list.len(queue) {
+                        let cur: u64 = int.widen(queue[head])
+                        head += 1
+                        let cz = cur & 31
+                        let cx = (cur >> 5) & 31
+                        let cy = cur >> 10
+                        if cy == 31 {
+                            reached = reached | (1u8 << FACE_PY)
+                        }
+                        if cy == 0 {
+                            reached = reached | (1u8 << FACE_NY)
+                        }
+                        if cx == 31 {
+                            reached = reached | (1u8 << FACE_PX)
+                        }
+                        if cx == 0 {
+                            reached = reached | (1u8 << FACE_NX)
+                        }
+                        if cz == 31 {
+                            reached = reached | (1u8 << FACE_PZ)
+                        }
+                        if cz == 0 {
+                            reached = reached | (1u8 << FACE_NZ)
+                        }
+                        if cx > 0 {
+                            let ni = (cy << 10) | ((cx - 1) << 5) | cz
+                            if visited[ni] == 0 && !chunk_is_solid(c, cx - 1, cy, cz) {
+                                visited[ni] = 1
+                                list.push(mut queue, int.truncate(ni))
+                            }
+                        }
+                        if cx < 31 {
+                            let ni = (cy << 10) | ((cx + 1) << 5) | cz
+                            if visited[ni] == 0 && !chunk_is_solid(c, cx + 1, cy, cz) {
+                                visited[ni] = 1
+                                list.push(mut queue, int.truncate(ni))
+                            }
+                        }
+                        if cy > 0 {
+                            let ni = ((cy - 1) << 10) | (cx << 5) | cz
+                            if visited[ni] == 0 && !chunk_is_solid(c, cx, cy - 1, cz) {
+                                visited[ni] = 1
+                                list.push(mut queue, int.truncate(ni))
+                            }
+                        }
+                        if cy < 31 {
+                            let ni = ((cy + 1) << 10) | (cx << 5) | cz
+                            if visited[ni] == 0 && !chunk_is_solid(c, cx, cy + 1, cz) {
+                                visited[ni] = 1
+                                list.push(mut queue, int.truncate(ni))
+                            }
+                        }
+                        if cz > 0 {
+                            let ni = (cy << 10) | (cx << 5) | (cz - 1)
+                            if visited[ni] == 0 && !chunk_is_solid(c, cx, cy, cz - 1) {
+                                visited[ni] = 1
+                                list.push(mut queue, int.truncate(ni))
+                            }
+                        }
+                        if cz < 31 {
+                            let ni = (cy << 10) | (cx << 5) | (cz + 1)
+                            if visited[ni] == 0 && !chunk_is_solid(c, cx, cy, cz + 1) {
+                                visited[ni] = 1
+                                list.push(mut queue, int.truncate(ni))
+                            }
+                        }
+                    }
+                    for target_u in (start_f_u + 1) .. 6u64 {
+                        let target_f: u8 = int.truncate(target_u)
+                        if (reached & (1u8 << target_f)) != 0 {
+                            vis = vis | face_pair_bit(start_f, target_f)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vis
+}
+
+// Brute-force A2 oracle: 3D voxel-by-voxel 6-connected BFS from ground_y / grounded material.
+fn oracle_ground_bfs(
+    w: World,
+    sx: u64,
+    sy: u64,
+    sz: u64,
+    ground_y: i32,
+    mats: MaterialTable,
+) -> List[u8] {
+    let vol = sx * sy * sz
+    let mut supported: List[u8] = list.with_capacity(vol)
+    list.fill(mut supported, vol, 0)
+    let mut q: List[u32] = list.with_capacity(vol)
+    for y in 0u64 .. sy {
+        for x in 0u64 .. sx {
+            for z in 0u64 .. sz {
+                let wx: i32 = int.narrow(x)
+                let wy: i32 = int.narrow(y)
+                let wz: i32 = int.narrow(z)
+                let mat = world_material(w, wx, wy, wz)
+                if mat != MAT_AIR && (wy <= ground_y || mats.is_grounded[int.widen(mat)]) {
+                    let idx = (y * sx + x) * sz + z
+                    supported[idx] = 1
+                    list.push(mut q, int.truncate(idx))
+                }
+            }
+        }
+    }
+    let mut head: u64 = 0
+    while head < list.len(q) {
+        let cur: u64 = int.widen(q[head])
+        head += 1
+        let z = cur % sz
+        let xy = cur / sz
+        let x = xy % sx
+        let y = xy / sx
+        let dirs: Inline[(i32, i32, i32), 6] =[
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ]
+        for di in 0u64 .. 6u64 {
+            let (dx, dy, dz) = dirs[di]
+            let nx_i: i32 = (int.narrow(x) : i32) + dx
+            let ny_i: i32 = (int.narrow(y) : i32) + dy
+            let nz_i: i32 = (int.narrow(z) : i32) + dz
+            if nx_i >= 0 && ny_i >= 0 && nz_i >= 0 {
+                let nx: u64 = int.narrow(nx_i)
+                let ny: u64 = int.narrow(ny_i)
+                let nz: u64 = int.narrow(nz_i)
+                if nx < sx && ny < sy && nz < sz {
+                    let nidx = (ny * sx + nx) * sz + nz
+                    if supported[nidx] == 0 && world_is_solid(w, nx_i, ny_i, nz_i) {
+                        supported[nidx] = 1
+                        list.push(mut q, int.truncate(nidx))
+                    }
+                }
+            }
+        }
+    }
+    supported
+}
+
+// Brute-force A8 occlusion oracle (pure L0 voxel-by-voxel walk).
+fn oracle_occlusion_l0(
+    w: World,
+    sx_fp: i64,
+    sy_fp: i64,
+    sz_fp: i64,
+    lx_fp: i64,
+    ly_fp: i64,
+    lz_fp: i64,
+    mats: MaterialTable,
+) -> (u32, u64) {
+    let raw_dx = lx_fp - sx_fp
+    let raw_dy = ly_fp - sy_fp
+    let raw_dz = lz_fp - sz_fp
+    let mx: i64 = if raw_dx < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let my: i64 = if raw_dy < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let mz: i64 = if raw_dz < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let ox: i64 = if mx != 0 {
+        -sx_fp
+    } else {
+        sx_fp
+    }
+    let oy: i64 = if my != 0 {
+        -sy_fp
+    } else {
+        sy_fp
+    }
+    let oz: i64 = if mz != 0 {
+        -sz_fp
+    } else {
+        sz_fp
+    }
+    let dx: u64 = if mx != 0 {
+        int.narrow(-raw_dx)
+    } else {
+        int.narrow(raw_dx)
+    }
+    let dy: u64 = if my != 0 {
+        int.narrow(-raw_dy)
+    } else {
+        int.narrow(raw_dy)
+    }
+    let dz: u64 = if mz != 0 {
+        int.narrow(-raw_dz)
+    } else {
+        int.narrow(raw_dz)
+    }
+    let mut vx_m = floor_div_fp(ox)
+    let mut vy_m = floor_div_fp(oy)
+    let mut vz_m = floor_div_fp(oz)
+    let mut count: u32 = 0
+    let mut weight: u64 = 0
+    loop {
+        let wx: i32 = int.truncate(vx_m ^ mx)
+        let wy: i32 = int.truncate(vy_m ^ my)
+        let wz: i32 = int.truncate(vz_m ^ mz)
+        let mat = world_material(w, wx, wy, wz)
+        if mat != MAT_AIR {
+            count += 1
+            weight += int.widen(mats.acoustic_weight_fp[int.widen(mat)])
+        }
+        if dx == 0 && dy == 0 && dz == 0 {
+            break
+        }
+        let nx = if dx == 0 {
+            0u64
+        } else {
+            plane_num(vx_m + 1, ox)
+        }
+        let ny = if dy == 0 {
+            0u64
+        } else {
+            plane_num(vy_m + 1, oy)
+        }
+        let nz = if dz == 0 {
+            0u64
+        } else {
+            plane_num(vz_m + 1, oz)
+        }
+        if dx != 0 && rat_le(nx, dx, ny, dy) && rat_le(nx, dx, nz, dz) {
+            if rat_gt_max(nx, dx, 65536u64) {
+                break
+            }
+            vx_m += 1
+        } else if dy != 0 && rat_le(ny, dy, nz, dz) {
+            if rat_gt_max(ny, dy, 65536u64) {
+                break
+            }
+            vy_m += 1
+        } else {
+            if rat_gt_max(nz, dz, 65536u64) {
+                break
+            }
+            vz_m += 1
+        }
+    }
+    (count, weight)
+}
+
+// --- Helper scene builders ---
+fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_wall: u8) {
+    let mut x = ox
+    while x < ox + width {
+        let mut z = oz
+        while z < oz + width {
+            let _ = world_set_voxel(mut w, x, 0, z, TEST_MAT_GROUND)
+            z += 1
+        }
+        x += 1
+    }
+    let mut y: i32 = 1
+    while y < height {
+        let mut wx = ox
+        while wx < ox + width {
+            let mut wz = oz
+            while wz < oz + width {
+                let on_edge = wx == ox || wx == ox + width - 1 || wz == oz || wz == oz + width - 1
+                let is_roof = y == height - 1
+                let is_mid_floor = y == height / 2
+                if on_edge || is_roof || is_mid_floor {
+                    let is_window = !is_roof && !is_mid_floor && y >= 3 && y <= 5 && (wx == ox +
+                        width / 2 || wz == oz + width / 2)
+                    if !is_window {
+                        let _ = world_set_voxel(mut w, wx, y, wz, mat_wall)
+                    }
+                }
+                wz += 1
+            }
+            wx += 1
+        }
+        y += 1
+    }
+}
+
+// ============================================================================
+// LAW V1: Cross-arch bitwise determinism (Cranelift, LLVM, x86_64, aarch64)
+// ============================================================================
+// This SHA-256 hash pins cross-target agreement across Cranelift and LLVM and
+// across x86_64 Linux and aarch64 Darwin. Computed on x86_64 Linux and written
+// by hand below.
+const V1_EXPECTED_SHA256: String =
+    "1775893110d54f1fc7dd768588a23bbd53b5be2d9eafc2e1308a64cb4eb9c76a"
+
+/// V1: Catches any ISA-, backend-, or float-rounding divergence across x86_64/aarch64
+/// and Cranelift/LLVM by hashing a full replay of carves, collapses, DDA rays,
+/// A3 air floods, remeshes (Quad8+Quad4), A8 audio probes, and RLE+Flate wire decode.
+@test
+fn v1_cross_arch_determinism() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut w = world_new()
+    for cx in 0i32 .. 2i32 {
+        for cz in 0i32 .. 2i32 {
+            add_mixed_chunk(mut w, ChunkCoord(x: cx, y: 0, z: cz))
+        }
+    }
+    build_structure(mut w, 4, 4, 12, 14, TEST_MAT_STONE)
+    build_structure(mut w, 24, 6, 12, 12, TEST_MAT_MASONRY)
+    build_structure(mut w, 10, 26, 10, 12, TEST_MAT_TIMBER)
+    build_structure(mut w, 34, 30, 10, 16, TEST_MAT_METAL)
+    let dummy = chunk_air()
+    let mut base_c0 = chunk_mixed_empty()
+    let mut tmp_rle: Bytes = list.with_capacity(65536)
+    encode_chunk_rle(w.chunks[0], false, dummy, mut tmp_rle)
+    let _ = result.unwrap(decode_chunk_rle_into(tmp_rle, 0, list.len(tmp_rle), false, dummy,
+        mut base_c0))
+    let solver = collapse_solver_new(w, 0, 32u16, 16384, 2048, mats)
+    let mut q = remesh_queue_new()
+    let mut h = std.sha256.start()
+    let cmds: Inline[VoxelCarveCmd, 6] =[
+        make_sphere_carve_cmd(10, 4, 4, 3, 1),
+        make_box_carve_cmd(24, 1, 6, 12, 2, 12, 2),
+        make_sphere_carve_cmd(15, 3, 30, 4, 3),
+        make_voxel_set_cmd(20, 5, 20, TEST_MAT_PANE, 4),
+        make_sphere_carve_cmd(36, 2, 32, 3, 5),
+        make_box_carve_cmd(4, 1, 4, 12, 2, 12, 6),
+    ]
+    for ci in 0u64 .. 6u64 {
+        let cmd = cmds[ci]
+        let changed = apply_carve_cmd(mut w, cmd)
+        hash_carve_cmd_into(mut h, cmd)
+        hash_u32_le(mut h, changed)
+        let cx: i32 = int.widen(cmd.x)
+        let cy: i32 = int.widen(cmd.y)
+        let cz: i32 = int.widen(cmd.z)
+        if cmd.op == CMD_SPHERE_CARVE {
+            let r: i32 = int.widen(cmd.param)
+            collapse_notify_box_carved(solver, w, cx - r, cy - r, cz - r, cx + r + 1, cy + r + 1,
+                cz + r + 1, mats)
+        } else if cmd.op == CMD_BOX_CARVE {
+            let dx: i32 = int.widen(cmd.param)
+            let dy: i32 = int.widen(cmd.flags & 0xFFu16)
+            let dz: i32 = int.widen((cmd.flags >> 8u16) & 0xFFu16)
+            collapse_notify_box_carved(solver, w, cx, cy, cz, cx + dx, cy + dy, cz + dz, mats)
+        } else if cmd.op == CMD_VOXEL_SET {
+            collapse_notify_box_carved(solver, w, cx, cy, cz, cx + 1, cy + 1, cz + 1, mats)
+        }
+        remesh_mark_voxel_dirty(mut q, w, cx, cy, cz, Urgent)
+    }
+    let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(4096)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(1024)
+    let mut ticks: u32 = 0
+    loop {
+        ticks += 1
+        let res = collapse_step(solver, mut w, 25000, 16u32, mut out_carves, mut out_debris)
+        hash_u32_le(mut h, res.detached_components)
+        hash_u32_le(mut h, res.cleared_voxels)
+        hash_u32_le(mut h, res.debris_clusters)
+        if res.converged || ticks > 200u32 {
+            break
+        }
+    }
+    for ccmd in out_carves {
+        hash_carve_cmd_into(mut h, ccmd)
+    }
+    for dcmd in out_debris {
+        hash_debris_cmd_into(mut h, dcmd)
+    }
+    let mut air_scratch = air_flood_scratch_new()
+    for slot in 0u64 .. world_chunk_count(w) {
+        let vis = update_chunk_air_vis(mut w.chunks[slot], mut air_scratch)
+        hash_u16_le(mut h, vis)
+    }
+    let mut vis_scratch = visibility_scratch_new(2)
+    let mut vis_chunks: List[ChunkCoord] = list.new()
+    traverse_visible_chunks(w, ChunkCoord(x: 0, y: 0, z: 0), 2, mut vis_scratch, mut vis_chunks)
+    hash_u64_le(mut h, list.len(vis_chunks))
+    for vc in vis_chunks {
+        hash_i32_le(mut h, vc.x)
+        hash_i32_le(mut h, vc.y)
+        hash_i32_le(mut h, vc.z)
+    }
+    let mut mscratch = mesher_scratch_new()
+    let mut mout = mesh_output_new(16384)
+    for slot in 0u64 .. world_chunk_count(w) {
+        let coord = w.coords[slot]
+        mesh_world_chunk(w, coord, mats, true, mut mscratch, mut mout)
+        hash_mesh_into(mut h, mout)
+        hash_chunk_into(mut h, w.chunks[slot])
+    }
+    let mut rng: u64 = 0xCAFEBABE12345678u64
+    for _ in 0u64 .. 128u64 {
+        let r0 = prng_next(mut rng)
+        let r1 = prng_next(mut rng)
+        let ox: i64 = (int.narrow(r0 & 63u64) : i64) * FP_ONE + FP_HALF
+        let oy: i64 = (int.narrow((r0 >> 6u64) & 31u64) : i64) * FP_ONE + FP_HALF
+        let oz: i64 = (int.narrow((r0 >> 12u64) & 63u64) : i64) * FP_ONE + FP_HALF
+        let dx: i64 = ((int.narrow(r1 & 255u64) : i64) - 128i64) * 512i64
+        let dy: i64 = ((int.narrow((r1 >> 8u64) & 255u64) : i64) - 128i64) * 512i64
+        let dz: i64 = ((int.narrow((r1 >> 16u64) & 255u64) : i64) - 128i64) * 512i64
+        let ray = RayFp(ox, oy, oz, dx, dy, dz, max_t_fp: 96u64 * 65536u64)
+        let hb = dda_raycast_ballistic(w, ray)
+        let hv = dda_raycast_visibility(w, ray)
+        assert(hb.hit == hv.hit && hb.vx == hv.vx && hb.vy == hv.vy && hb.vz == hv.vz)
+        hash_ray_hit_into(mut h, hb)
+    }
+    // Exercise math3d Vec3/Ray/Aabb adapters deterministically as part of V1.
+    let m_ray = math3d.Ray(
+        origin: math3d.vec3.new(2.5f32, 4.5f32, 10.5f32),
+        dir: math3d.vec3.new(1.0f32, 0.125f32, 0.5f32),
+    )
+    let m_hit = raycast_ballistic(w, m_ray, 64.0f32)
+    hash_ray_hit_into(mut h, m_hit)
+    let aabb0 = chunk_aabb(ChunkCoord(x: 0, y: 0, z: 0))
+    hash_u32_le(mut h, float.to_bits32(aabb0.min.x))
+    hash_u32_le(mut h, float.to_bits32(aabb0.max.x))
+    let rev = probe_reverb_vec3(w, math3d.vec3.new(10.5f32, 6.5f32, 10.5f32), 48.0f32, 16u32)
+    hash_u32_le(mut h, rev.hits)
+    hash_u32_le(mut h, rev.sky_escapes)
+    hash_u64_le(mut h, rev.mean_hit_dist_fp)
+    hash_u32_le(mut h, rev.sky_escape_bps)
+    let occ = probe_occlusion_vec3(
+        w,
+        math3d.vec3.new(2.5f32, 4.5f32, 10.5f32),
+        math3d.vec3.new(36.5f32, 8.5f32, 34.5f32),
+        mats,
+    )
+    hash_u32_le(mut h, occ.solid_voxels)
+    hash_u64_le(mut h, occ.weighted_thickness_fp)
+    let mut wire_buf: Bytes = list.with_capacity(32768)
+    encode_chunk_wire(ChunkCoord(x: 0, y: 0, z: 0), w.chunks[0], true, base_c0, mut tmp_rle,
+        mut wire_buf)
+    let mut decoded_c0 = chunk_mixed_empty()
+    let _ = result.unwrap(decode_chunk_wire_into(wire_buf, base_c0, mut tmp_rle, mut decoded_c0))
+    let _ = update_chunk_air_vis(mut decoded_c0, mut air_scratch)
+    assert(chunk_sha256(decoded_c0) == chunk_sha256(w.chunks[0]))
+    hash_chunk_into(mut h, decoded_c0)
+    let got_hex = digest_to_hex(std.sha256.finish(h))
+    assert(got_hex == V1_EXPECTED_SHA256)
+    Ok(())
+}
+
+// ============================================================================
+// LAW V2: Mesh, occupancy and hierarchical DDA agree with brute-force oracles
+// ============================================================================
+/// V2: Catches greedy meshing omissions/overlaps/AO errors and hierarchical DDA mismatches
+/// against independent brute-force face rasterization and voxel-by-voxel L0 walking.
+@test
+fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut mscratch = mesher_scratch_new()
+    let mut mout = mesh_output_new(32768)
+    let empty_w = world_new()
+    // Case 1: 3D checkerboard in 16^3 subvolume (worst-case zero greedy merge, max faces).
+    let mut chk = chunk_mixed_empty()
+    for y in 0u64 .. 16u64 {
+        for x in 0u64 .. 16u64 {
+            for z in 0u64 .. 16u64 {
+                if ((x + y + z) & 1) == 0 {
+                    let _ = chunk_set_voxel(mut chk, x, y, z, TEST_MAT_STONE)
+                }
+            }
+        }
+    }
+    mesh_chunk(chk, mats, true, mut mscratch, mut mout)
+    verify_mesh_against_oracle(chk, false, empty_w, ChunkCoord(x: 0, y: 0, z: 0), mout)
+    // Case 2: Hollow sphere + blast craters + multiple materials & damage tiers.
+    let mut crater = chunk_mixed_empty()
+    for y in 0u64 .. 32u64 {
+        for x in 0u64 .. 32u64 {
+            for z in 0u64 .. 32u64 {
+                let dx: i32 = (int.narrow(x) : i32) - 16
+                let dy: i32 = (int.narrow(y) : i32) - 16
+                let dz: i32 = (int.narrow(z) : i32) - 16
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 <= 196 && d2 >= 64 {
+                    let m: u8 = if ((x >> 2) + (y >> 2)) % 2 == 0 {
+                        TEST_MAT_MASONRY
+                    } else {
+                        TEST_MAT_METAL
+                    }
+                    let _ = chunk_set_voxel(mut crater, x, y, z, m)
+                    if ((x + y + z) & 7) == 0 {
+                        chunk_set_damage(mut crater, x, y, z, int.truncate((x + y) & 3))
+                    }
+                }
+            }
+        }
+    }
+    let _ = carve_sphere_chunk(mut crater, 10, 16, 16, 4)
+    let _ = carve_sphere_chunk(mut crater, 22, 18, 12, 3)
+    let _ = carve_box_chunk(mut crater, 14, 0, 14, 18, 32, 18)
+    mesh_chunk(crater, mats, true, mut mscratch, mut mout)
+    verify_mesh_against_oracle(crater, false, empty_w, ChunkCoord(x: 0, y: 0, z: 0), mout)
+    // Case 3: Cross-chunk boundary carves with 26-neighbor AO and culling.
+    let mut w = world_new()
+    for cy in 0i32 .. 2i32 {
+        for cx in 0i32 .. 2i32 {
+            for cz in 0i32 .. 2i32 {
+                add_mixed_chunk(mut w, ChunkCoord(x: cx, y: cy, z: cz))
+            }
+        }
+    }
+    for y in 16i32 .. 48i32 {
+        for x in 16i32 .. 48i32 {
+            for z in 16i32 .. 48i32 {
+                let m: u8 = if y < 20 {
+                    TEST_MAT_GROUND
+                } else {
+                    TEST_MAT_STONE
+                }
+                let _ = world_set_voxel(mut w, x, y, z, m)
+            }
+        }
+    }
+    let _ = carve_sphere(mut w, 32, 32, 32, 7)
+    let _ = carve_sphere(mut w, 31, 24, 31, 5)
+    let _ = carve_box(mut w, 28, 30, 14, 36, 38, 50)
+    let c000 = ChunkCoord(x: 0, y: 0, z: 0)
+    mesh_world_chunk(w, c000, mats, true, mut mscratch, mut mout)
+    verify_world_mesh_against_oracle(w, c000, mout)
+    let c111 = ChunkCoord(x: 1, y: 1, z: 1)
+    mesh_world_chunk(w, c111, mats, true, mut mscratch, mut mout)
+    verify_world_mesh_against_oracle(w, c111, mout)
+    // Part B: Hierarchical DDA vs plain voxel-by-voxel L0 walk across all 8 octants.
+    let mut rng: u64 = 0x0123456789ABCDEFu64
+    let mut hier_steps: u64 = 0
+    let mut brute_steps: u64 = 0
+    let edge_rays: Inline[RayFp, 6] =[
+        RayFp(ox: 0 * FP_ONE + FP_HALF, oy: 0 * FP_ONE + FP_HALF, oz: 0 * FP_ONE + FP_HALF,
+            dx: FP_ONE, dy: FP_ONE, dz: FP_ONE, max_t_fp: 100u64 * 65536u64),
+        RayFp(ox: 60 * FP_ONE + FP_HALF, oy: 60 * FP_ONE + FP_HALF, oz: 60 * FP_ONE + FP_HALF,
+            dx: -FP_ONE, dy: -FP_ONE, dz: -FP_ONE, max_t_fp: 100u64 * 65536u64),
+        RayFp(ox: 2 * FP_ONE, oy: 32 * FP_ONE, oz: 32 * FP_ONE, dx: FP_ONE, dy: 0, dz: 0,
+            max_t_fp: 80u64 * 65536u64),
+        RayFp(ox: 62 * FP_ONE, oy: 32 * FP_ONE, oz: 32 * FP_ONE, dx: -FP_ONE, dy: 0, dz: 0,
+            max_t_fp: 80u64 * 65536u64),
+        RayFp(ox: 20 * FP_ONE + FP_HALF, oy: 20 * FP_ONE + FP_HALF, oz: 20 * FP_ONE + FP_HALF,
+            dx: FP_ONE, dy: 0, dz: 0, max_t_fp: 40u64 * 65536u64),
+        RayFp(ox: 5 * FP_ONE + FP_HALF, oy: 55 * FP_ONE + FP_HALF, oz: 5 * FP_ONE + FP_HALF,
+            dx: FP_ONE, dy: -FP_ONE, dz: FP_ONE, max_t_fp: 100u64 * 65536u64),
+    ]
+    for ri in 0u64 .. 6u64 {
+        let ray = edge_rays[ri]
+        let h_hit = dda_raycast_ballistic(w, ray)
+        let b_hit = dda_raycast_bruteforce_l0(w, ray)
+        assert(h_hit.hit == b_hit.hit)
+        assert(h_hit.vx == b_hit.vx && h_hit.vy == b_hit.vy && h_hit.vz == b_hit.vz)
+        assert(h_hit.face == b_hit.face && h_hit.mat == b_hit.mat && h_hit.t_fp == b_hit.t_fp)
+    }
+    for _ in 0u64 .. 1000u64 {
+        let r0 = prng_next(mut rng)
+        let r1 = prng_next(mut rng)
+        let ox: i64 = ((int.narrow(r0 & 127u64) : i64) - 16i64) * FP_ONE + (int.narrow((r0 >>
+            7u64) & 65535u64) : i64)
+        let oy: i64 = ((int.narrow((r0 >> 23u64) & 127u64) : i64) - 16i64) * FP_ONE + (int.narrow(
+            (r0 >> 30u64) & 65535u64) : i64)
+        let oz: i64 = ((int.narrow((r0 >> 46u64) & 127u64) : i64) - 16i64) * FP_ONE + (int.narrow(
+            r1 & 65535u64) : i64)
+        let dx: i64 = ((int.narrow((r1 >> 16u64) & 511u64) : i64) - 256i64) * 256i64
+        let dy: i64 = ((int.narrow((r1 >> 25u64) & 511u64) : i64) - 256i64) * 256i64
+        let dz: i64 = ((int.narrow((r1 >> 34u64) & 511u64) : i64) - 256i64) * 256i64
+        if dx == 0 && dy == 0 && dz == 0 {
+            continue
+        }
+        let ray = RayFp(ox, oy, oz, dx, dy, dz, max_t_fp: 96u64 * 65536u64)
+        let h_hit = dda_raycast_ballistic(w, ray)
+        let b_hit = dda_raycast_bruteforce_l0(w, ray)
+        assert(h_hit.hit == b_hit.hit)
+        assert(h_hit.vx == b_hit.vx && h_hit.vy == b_hit.vy && h_hit.vz == b_hit.vz)
+        assert(h_hit.face == b_hit.face && h_hit.mat == b_hit.mat && h_hit.t_fp == b_hit.t_fp)
+        hier_steps += int.widen(h_hit.steps)
+        brute_steps += int.widen(b_hit.steps)
+    }
+    assert(hier_steps < brute_steps)
+    Ok(())
+}
+
+// ============================================================================
+// LAW A1: Visibility and audio queries never false-occlude on OR bricks
+// ============================================================================
+/// A1: Catches the "hidden in plain sight" bug where a visibility or audio ray
+/// stops early on a partially-solid OR brick. Verifies fully solid AND bricks early-out identically to L0.
+@test
+fn a1_visibility_never_false_occludes() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut w = world_new()
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+    let _ = world_set_voxel(mut w, 12, 12, 12, TEST_MAT_STONE)
+    assert(chunk_l1_or(w.chunks[0], 3, 3, 3))
+    assert(!chunk_l1_and(w.chunks[0], 3, 3, 3))
+    for y in 12i32 .. 16i32 {
+        for z in 12i32 .. 16i32 {
+            let oy: i64 = int.widen(y)
+            let oz: i64 = int.widen(z)
+            let ray = RayFp(
+                ox: 2 * FP_ONE + FP_HALF,
+                oy: oy * FP_ONE + FP_HALF,
+                oz: oz * FP_ONE + FP_HALF,
+                dx: FP_ONE,
+                dy: 0,
+                dz: 0,
+                max_t_fp: 25u64 * 65536u64,
+            )
+            let vis = dda_raycast_visibility(w, ray)
+            let l0 = dda_raycast_bruteforce_l0(w, ray)
+            assert(vis.hit == l0.hit)
+            if y == 12 && z == 12 {
+                assert(vis.hit)
+            } else {
+                assert(!vis.hit)
+            }
+            let occ = probe_occlusion_fp(
+                w,
+                2 * FP_ONE + FP_HALF,
+                oy * FP_ONE + FP_HALF,
+                oz * FP_ONE + FP_HALF,
+                26 * FP_ONE + FP_HALF,
+                oy * FP_ONE + FP_HALF,
+                oz * FP_ONE + FP_HALF,
+                mats,
+            )
+            if y == 12 && z == 12 {
+                assert(occ.solid_voxels == 1u32)
+            } else {
+                assert(occ.solid_voxels == 0u32 && !occ.occluded)
+            }
+        }
+    }
+    for y in 12i32 .. 16i32 {
+        for x in 20i32 .. 24i32 {
+            for z in 12i32 .. 16i32 {
+                let _ = world_set_voxel(mut w, x, y, z, TEST_MAT_METAL)
+            }
+        }
+    }
+    assert(chunk_l1_and(w.chunks[0], 5, 3, 3))
+    let solid_ray = RayFp(
+        ox: 17 * FP_ONE + FP_HALF,
+        oy: 13 * FP_ONE + FP_HALF,
+        oz: 13 * FP_ONE + FP_HALF,
+        dx: FP_ONE,
+        dy: 0,
+        dz: 0,
+        max_t_fp: 20u64 * 65536u64,
+    )
+    let vis_solid = dda_raycast_visibility(w, solid_ray)
+    let l0_solid = dda_raycast_bruteforce_l0(w, solid_ray)
+    assert(vis_solid.hit && vis_solid.early_and_hit)
+    assert(vis_solid.vx == l0_solid.vx && vis_solid.vy == l0_solid.vy && vis_solid.vz ==
+        l0_solid.vz)
+    assert(vis_solid.face == l0_solid.face && vis_solid.t_fp == l0_solid.t_fp)
+    let _ = world_set_voxel(mut w, 21, 13, 13, MAT_AIR)
+    assert(!chunk_l1_and(w.chunks[0], 5, 3, 3))
+    assert(chunk_l1_or(w.chunks[0], 5, 3, 3))
+    let mut rng: u64 = 0xDEADBEEFCAFE1234u64
+    for _ in 0u64 .. 200u64 {
+        let r = prng_next(mut rng)
+        let x: i32 = int.narrow(r & 31u64)
+        let y: i32 = int.narrow((r >> 5u64) & 31u64)
+        let z: i32 = int.narrow((r >> 10u64) & 31u64)
+        let _ = world_set_voxel(mut w, x, y, z, TEST_MAT_TIMBER)
+    }
+    for _ in 0u64 .. 300u64 {
+        let r0 = prng_next(mut rng)
+        let r1 = prng_next(mut rng)
+        let sx: i64 = (int.narrow(r0 & 31u64) : i64) * FP_ONE + FP_HALF
+        let sy: i64 = (int.narrow((r0 >> 5u64) & 31u64) : i64) * FP_ONE + FP_HALF
+        let sz: i64 = (int.narrow((r0 >> 10u64) & 31u64) : i64) * FP_ONE + FP_HALF
+        let lx: i64 = (int.narrow(r1 & 31u64) : i64) * FP_ONE + FP_HALF
+        let ly: i64 = (int.narrow((r1 >> 5u64) & 31u64) : i64) * FP_ONE + FP_HALF
+        let lz: i64 = (int.narrow((r1 >> 10u64) & 31u64) : i64) * FP_ONE + FP_HALF
+        let ray = RayFp(ox: sx, oy: sy, oz: sz, dx: lx - sx, dy: ly - sy, dz: lz - sz,
+            max_t_fp: 65536u64)
+        let hv = dda_raycast_visibility(w, ray)
+        let bl = dda_raycast_bruteforce_l0(w, ray)
+        assert(!(hv.hit && !bl.hit))
+        assert(hv.hit == bl.hit && hv.vx == bl.vx && hv.vy == bl.vy && hv.vz == bl.vz)
+        let occ = probe_occlusion_fp(w, sx, sy, sz, lx, ly, lz, mats)
+        let (exp_cnt, exp_wt) = oracle_occlusion_l0(w, sx, sy, sz, lx, ly, lz, mats)
+        assert(occ.solid_voxels == exp_cnt)
+        assert(occ.weighted_thickness_fp == exp_wt)
+    }
+    let mut room = world_new()
+    add_mixed_chunk(mut room, ChunkCoord(x: 0, y: 0, z: 0))
+    build_structure(mut room, 4, 4, 16, 12, TEST_MAT_STONE)
+    // Listener stands in the upper story (y = 8, between mid-floor y = 6 and roof y = 11).
+    let rev_closed = probe_reverb_fp(room, 12 * FP_ONE, 8 * FP_ONE, 12 * FP_ONE, 40u64 * 65536u64,
+        16u32)
+    assert(rev_closed.sky_escapes == 0u32 && rev_closed.hits == 16u32)
+    let _ = carve_box(mut room, 5, 10, 5, 19, 13, 19)
+    let rev_open = probe_reverb_fp(room, 12 * FP_ONE, 8 * FP_ONE, 12 * FP_ONE, 40u64 * 65536u64,
+        16u32)
+    assert(rev_open.sky_escapes > 0u32)
+    assert(rev_open.sky_escape_bps > rev_closed.sky_escape_bps)
+    Ok(())
+}
+
+// ============================================================================
+// LAW A2: Collapse matches brute-force ground BFS (split bricks + disjoint faces)
+// ============================================================================
+fn assert_world_matches_ground_bfs(w: World, sx: u64, sy: u64, sz: u64, ground_y: i32,
+    mats: MaterialTable) {
+    let supported = oracle_ground_bfs(w, sx, sy, sz, ground_y, mats)
+    for y in 0u64 .. sy {
+        for x in 0u64 .. sx {
+            for z in 0u64 .. sz {
+                let wx: i32 = int.narrow(x)
+                let wy: i32 = int.narrow(y)
+                let wz: i32 = int.narrow(z)
+                let is_sol = world_is_solid(w, wx, wy, wz)
+                let idx = (y * sx + x) * sz + z
+                if is_sol {
+                    assert(supported[idx] == 1u8)
+                }
+            }
+        }
+    }
+}
+
+fn run_collapse_to_convergence(
+    solver: CollapseSolver,
+    mut w: World,
+    step_budget: u64,
+    mut out_carves: List[VoxelCarveCmd],
+    mut out_debris: List[DebrisSpawnCmd],
+) -> u32 {
+    let mut ticks: u32 = 0
+    loop {
+        ticks += 1
+        let res = collapse_step(solver, mut w, step_budget, 16u32, mut out_carves, mut out_debris)
+        if res.converged {
+            return ticks
+        }
+        assert(ticks < 500u32)
+    }
+}
+
+/// A2: Catches split-brick false support, 6-bit face-mask false adjacency, and
+/// `bound steps` suspension corruption by comparing surviving voxels against brute-force ground BFS.
+@test
+fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(4096)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(1024)
+    // Test 1: A single 4x4x4 brick holding TWO UNCONNECTED WALLS.
+    let mut w1 = world_new()
+    add_mixed_chunk(mut w1, ChunkCoord(x: 0, y: 0, z: 0))
+    for y in 0i32 .. 12i32 {
+        for z in 0i32 .. 4i32 {
+            let m: u8 = if y == 0 {
+                TEST_MAT_GROUND
+            } else {
+                TEST_MAT_METAL
+            }
+            let _ = world_set_voxel(mut w1, 0, y, z, m)
+            let _ = world_set_voxel(mut w1, 3, y, z, m)
+        }
+    }
+    let s1 = collapse_solver_new(w1, 0, 60u16, 4096, 512, mats)
+    let _ = carve_box(mut w1, 3, 1, 0, 4, 4, 4)
+    collapse_notify_box_carved(s1, w1, 3, 1, 0, 4, 4, 4, mats)
+    let _ = run_collapse_to_convergence(s1, mut w1, 50000, mut out_carves, mut out_debris)
+    for y in 4i32 .. 12i32 {
+        for z in 0i32 .. 4i32 {
+            assert(world_is_solid(w1, 0, y, z))
+            assert(!world_is_solid(w1, 3, y, z))
+        }
+    }
+    assert_world_matches_ground_bfs(w1, 16, 16, 16, 0, mats)
+    // Test 2: Two bricks whose faces touch the shared boundary plane at DISJOINT coordinates.
+    let mut w2 = world_new()
+    add_mixed_chunk(mut w2, ChunkCoord(x: 0, y: 0, z: 0))
+    for y in 0i32 .. 5i32 {
+        let m: u8 = if y == 0 {
+            TEST_MAT_GROUND
+        } else {
+            TEST_MAT_METAL
+        }
+        let _ = world_set_voxel(mut w2, 3, y, 0, m)
+    }
+    for y in 0i32 .. 8i32 {
+        let m: u8 = if y == 0 {
+            TEST_MAT_GROUND
+        } else {
+            TEST_MAT_METAL
+        }
+        let _ = world_set_voxel(mut w2, 4, y, 3, m)
+    }
+    let s2 = collapse_solver_new(w2, 0, 60u16, 4096, 512, mats)
+    let _ = carve_box(mut w2, 4, 1, 3, 5, 7, 4)
+    collapse_notify_box_carved(s2, w2, 4, 1, 3, 5, 7, 4, mats)
+    let _ = run_collapse_to_convergence(s2, mut w2, 50000, mut out_carves, mut out_debris)
+    assert(world_is_solid(w2, 3, 4, 0))
+    assert(!world_is_solid(w2, 4, 7, 3))
+    assert_world_matches_ground_bfs(w2, 16, 16, 16, 0, mats)
+    // Test 3: Bridged structures severed under tight `bound steps` (forced multi-tick suspension).
+    let mut w3 = world_new()
+    add_mixed_chunk(mut w3, ChunkCoord(x: 0, y: 0, z: 0))
+    build_structure(mut w3, 2, 4, 8, 12, TEST_MAT_METAL)
+    build_structure(mut w3, 16, 4, 8, 12, TEST_MAT_METAL)
+    for x in 10i32 .. 16i32 {
+        for z in 6i32 .. 10i32 {
+            let _ = world_set_voxel(mut w3, x, 11, z, TEST_MAT_METAL)
+        }
+    }
+    let s3 = collapse_solver_new(w3, 0, 60u16, 8192, 1024, mats)
+    let _ = carve_box(mut w3, 2, 1, 4, 10, 4, 12)
+    collapse_notify_box_carved(s3, w3, 2, 1, 4, 10, 4, 12, mats)
+    let _ = run_collapse_to_convergence(s3, mut w3, 2000, mut out_carves, mut out_debris)
+    assert(world_is_solid(w3, 2, 10, 4))
+    assert_world_matches_ground_bfs(w3, 32, 32, 32, 0, mats)
+    let _ = carve_box(mut w3, 12, 10, 5, 14, 13, 11)
+    collapse_notify_box_carved(s3, w3, 12, 10, 5, 14, 13, 11, mats)
+    list.clear(mut out_carves)
+    list.clear(mut out_debris)
+    let ticks = run_collapse_to_convergence(s3, mut w3, 1500, mut out_carves, mut out_debris)
+    assert(ticks > 1u32)
+    assert(list.len(out_debris) > 0)
+    assert(!world_is_solid(w3, 2, 10, 4))
+    assert(world_is_solid(w3, 16, 10, 4))
+    assert_world_matches_ground_bfs(w3, 32, 32, 32, 0, mats)
+    Ok(())
+}
+
+// ============================================================================
+// LAW A3: Face-pair air connectivity matches brute-force flood + traversal BFS
+// ============================================================================
+/// A3: Catches Kogge-Stone Z-fill bugs and false leaks across dividing walls by
+/// comparing all 15 face-pair bits against brute-force per-pair 3D BFS, and verifies
+/// Tom Crawley's chunk visibility traversal BFS.
+@test
+fn a3_air_connectivity_matches_brute_force() -> Result[(), ()] {
+    let mut scratch = air_flood_scratch_new()
+    assert(compute_air_connectivity(chunk_air(), mut scratch) == AIR_VIS_ALL)
+    assert(compute_air_connectivity(chunk_solid(TEST_MAT_STONE), mut scratch) == 0u16)
+    let mut wall = chunk_mixed_empty()
+    for y in 0u64 .. 32u64 {
+        for z in 0u64 .. 32u64 {
+            let _ = chunk_set_voxel(mut wall, 15, y, z, TEST_MAT_STONE)
+        }
+    }
+    let got_wall = compute_air_connectivity(wall, mut scratch)
+    let exp_wall = oracle_air_connectivity(wall)
+    assert(got_wall == exp_wall)
+    assert(!air_vis_connected(got_wall, FACE_PX, FACE_NX))
+    assert(air_vis_connected(got_wall, FACE_PX, FACE_PY))
+    assert(air_vis_connected(got_wall, FACE_NX, FACE_PY))
+    let mut tunnel = chunk_solid(TEST_MAT_STONE)
+    chunk_materialize(mut tunnel)
+    for x in 0u64 .. 17u64 {
+        let _ = chunk_set_voxel(mut tunnel, x, 10, 10, MAT_AIR)
+    }
+    for z in 10u64 .. 32u64 {
+        let _ = chunk_set_voxel(mut tunnel, 16, 10, z, MAT_AIR)
+    }
+    let got_tun = compute_air_connectivity(tunnel, mut scratch)
+    let exp_tun = oracle_air_connectivity(tunnel)
+    assert(got_tun == exp_tun)
+    assert(got_tun == face_pair_bit(FACE_NX, FACE_PZ))
+    let mut swiss = chunk_solid(TEST_MAT_MASONRY)
+    chunk_materialize(mut swiss)
+    let _ = carve_sphere_chunk(mut swiss, 0, 16, 16, 6)
+    let _ = carve_sphere_chunk(mut swiss, 10, 16, 16, 6)
+    let _ = carve_sphere_chunk(mut swiss, 10, 26, 16, 6)
+    let _ = carve_sphere_chunk(mut swiss, 10, 31, 16, 6)
+    let _ = carve_sphere_chunk(mut swiss, 31, 4, 4, 4)
+    assert(compute_air_connectivity(swiss, mut scratch) == oracle_air_connectivity(swiss))
+    let mut w = world_new()
+    for cy in -2i32 .. 3i32 {
+        for cz in -2i32 .. 3i32 {
+            add_solid_chunk(mut w, ChunkCoord(x: 1, y: cy, z: cz), TEST_MAT_STONE)
+        }
+    }
+    let mut vscratch = visibility_scratch_new(2)
+    assert(!has_air_path(w, ChunkCoord(x: 0, y: 0, z: 0), ChunkCoord(x: 2, y: 0, z: 0), 2,
+        mut vscratch))
+    let slot_100 = option.unwrap(world_chunk_slot(w, ChunkCoord(x: 1, y: 0, z: 0)))
+    chunk_materialize(mut w.chunks[slot_100])
+    let _ = carve_box_chunk(mut w.chunks[slot_100], 0, 15, 15, 32, 17, 17)
+    let _ = update_chunk_air_vis(mut w.chunks[slot_100], mut scratch)
+    assert(has_air_path(w, ChunkCoord(x: 0, y: 0, z: 0), ChunkCoord(x: 2, y: 0, z: 0), 2,
+        mut vscratch))
+    Ok(())
+}
+
+// ============================================================================
+// LAW V3: Zero-allocation hot paths under `bound bytes 0`
+// ============================================================================
+/// V3: Catches any heap allocation on hot paths (mesh, carve, DDA, collapse step,
+/// A3 air flood, A8 audio probes, and fused RLE decode) using Hirsel `bound bytes 0`.
+@test
+fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut w = world_new()
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+    build_structure(mut w, 4, 4, 12, 12, TEST_MAT_STONE)
+    let mut mscratch = mesher_scratch_new()
+    let mut mout = mesh_output_new(16384)
+    let mut air_scratch = air_flood_scratch_new()
+    let solver = collapse_solver_new(w, 0, 32u16, 8192, 1024, mats)
+    let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(2048)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(512)
+    let dummy = chunk_air()
+    let mut rle_buf: Bytes = list.with_capacity(65536)
+    encode_chunk_rle(w.chunks[0], false, dummy, mut rle_buf)
+    let mut rle_dst = chunk_mixed_empty()
+    let ray = RayFp(
+        ox: 1 * FP_ONE + FP_HALF,
+        oy: 5 * FP_ONE + FP_HALF,
+        oz: 8 * FP_ONE + FP_HALF,
+        dx: FP_ONE,
+        dy: 0,
+        dz: 0,
+        max_t_fp: 30u64 * 65536u64,
+    )
+    let zero_res = bound bytes 0 {
+        mesh_chunk(w.chunks[0], mats, true, mut mscratch, mut mout)
+        assert(mout.quad_count > 0u32)
+        let carved = carve_sphere(mut w, 10, 2, 10, 3)
+        assert(carved > 0u32)
+        let hb = dda_raycast_ballistic(w, ray)
+        let hv = dda_raycast_visibility(w, ray)
+        assert(hb.hit == hv.hit)
+        collapse_notify_box_carved(solver, w, 7, 0, 7, 14, 6, 14, mats)
+        let _ = collapse_step(solver, mut w, 10000, 16u32, mut out_carves, mut out_debris)
+        let _ = update_chunk_air_vis(mut w.chunks[0], mut air_scratch)
+        let _ = probe_reverb_fp(w, 10 * FP_ONE, 6 * FP_ONE, 10 * FP_ONE, 32u64 * 65536u64, 16u32)
+        let _ = probe_occlusion_fp(w, 2 * FP_ONE, 5 * FP_ONE, 8 * FP_ONE, 20 * FP_ONE, 5 * FP_ONE,
+            8 * FP_ONE, mats)
+        let dec_res = decode_chunk_rle_into(rle_buf, 0, list.len(rle_buf), false, dummy,
+            mut rle_dst)
+        assert(match dec_res {
+            Ok(()) => true,
+            Error(_) => false
+        })
+    }
+    let _ = result.unwrap(zero_res)
+    Ok(())
+}
+
+// ============================================================================
+// Queue & Replication Laws
+// ============================================================================
+/// Verifies remesh queue urgent-before-normal ordering, per-chunk monotonic revision
+/// stale-result rejection, in-flight redirty re-enqueue, and selective boundary dirtying.
+@test
+fn q1_remesh_queue_revisions_and_neighbors() -> Result[(), ()] {
+    let mut w = world_new()
+    let c0 = ChunkCoord(x: 0, y: 0, z: 0)
+    let c_px = ChunkCoord(x: 1, y: 0, z: 0)
+    let c_nx = ChunkCoord(x: -1, y: 0, z: 0)
+    add_mixed_chunk(mut w, c0)
+    add_solid_chunk(mut w, c_px, TEST_MAT_STONE)
+    add_air_chunk(mut w, c_nx)
+    let mut q = remesh_queue_new()
+    let _ = remesh_mark_chunk(mut q, c_px, Normal)
+    let _ = remesh_mark_chunk(mut q, c0, Urgent)
+    let j1 = option.unwrap(remesh_pop(mut q))
+    assert(j1.coord == c0 && j1.priority == Urgent)
+    let rev2 = remesh_mark_chunk(mut q, c0, Urgent)
+    assert(rev2 > j1.rev)
+    assert(!remesh_complete(mut q, c0, j1.rev, j1.global_epoch))
+    let j2 = option.unwrap(remesh_pop(mut q))
+    assert(j2.coord == c0 && j2.rev == rev2)
+    assert(remesh_complete(mut q, c0, j2.rev, j2.global_epoch))
+    let j3 = option.unwrap(remesh_pop(mut q))
+    assert(j3.coord == c_px)
+    assert(remesh_complete(mut q, c_px, j3.rev, j3.global_epoch))
+    assert(match remesh_pop(mut q) {
+        None => true,
+        Some(_) => false
+    })
+    remesh_mark_voxel_dirty(mut q, w, 31, 10, 10, Urgent)
+    let a = option.unwrap(remesh_pop(mut q))
+    let b = option.unwrap(remesh_pop(mut q))
+    assert((a.coord == c0 && b.coord == c_px) || (a.coord == c_px && b.coord == c0))
+    let _ = remesh_complete(mut q, a.coord, a.rev, a.global_epoch)
+    let _ = remesh_complete(mut q, b.coord, b.rev, b.global_epoch)
+    remesh_mark_voxel_dirty(mut q, w, 0, 10, 10, Normal)
+    let only = option.unwrap(remesh_pop(mut q))
+    assert(only.coord == c0)
+    assert(match remesh_pop(mut q) {
+        None => true,
+        Some(_) => false
+    })
+    Ok(())
+}
+
+/// V6: Verifies RLE + Raw Flate + XOR-delta wire encoding and decoding round-trip
+/// reproduces bit-identical chunk state (L0, L1/L2 OR+AND, solid_sides, materials).
+@test
+fn v6_wire_rle_flate_delta_roundtrip() -> Result[(), ()] {
+    let dummy = chunk_air()
+    let mut base = chunk_mixed_empty()
+    for y in 0u64 .. 16u64 {
+        for x in 0u64 .. 32u64 {
+            for z in 0u64 .. 32u64 {
+                let m: u8 = if y == 0 {
+                    TEST_MAT_GROUND
+                } else {
+                    TEST_MAT_STONE
+                }
+                let _ = chunk_set_voxel(mut base, x, y, z, m)
+            }
+        }
+    }
+    let mut damaged = chunk_mixed_empty()
+    let mut rle_scratch: Bytes = list.with_capacity(65536)
+    encode_chunk_rle(base, false, dummy, mut rle_scratch)
+    let _ = result.unwrap(decode_chunk_rle_into(rle_scratch, 0, list.len(rle_scratch), false, dummy,
+        mut damaged))
+    let _ = carve_sphere_chunk(mut damaged, 16, 12, 16, 5)
+    let _ = carve_box_chunk(mut damaged, 4, 8, 4, 10, 16, 10)
+    damaged.rev = 42
+    let mut wire_full: Bytes = list.with_capacity(32768)
+    let mut wire_delta: Bytes = list.with_capacity(32768)
+    let coord = ChunkCoord(x: 3, y: -1, z: 7)
+    encode_chunk_wire(coord, damaged, false, dummy, mut rle_scratch, mut wire_full)
+    encode_chunk_wire(coord, damaged, true, base, mut rle_scratch, mut wire_delta)
+    assert(list.len(wire_delta) < 4096)
+    let mut dec_full = chunk_mixed_empty()
+    let h_full = result.unwrap(decode_chunk_wire_into(wire_full, dummy, mut rle_scratch,
+        mut dec_full))
+    assert(h_full.coord == coord && h_full.chunk_rev == 42u32 && !h_full.is_xor_delta)
+    assert(chunk_sha256(dec_full) == chunk_sha256(damaged))
+    let mut dec_delta = chunk_mixed_empty()
+    let h_delta = result.unwrap(decode_chunk_wire_into(wire_delta, base, mut rle_scratch,
+        mut dec_delta))
+    assert(h_delta.coord == coord && h_delta.chunk_rev == 42u32 && h_delta.is_xor_delta)
+    assert(chunk_sha256(dec_delta) == chunk_sha256(damaged))
+    let solid_c = chunk_solid(TEST_MAT_METAL)
+    let mut wire_homo: Bytes = list.with_capacity(64)
+    encode_chunk_wire(coord, solid_c, false, dummy, mut rle_scratch, mut wire_homo)
+    assert(list.len(wire_homo) == WIRE_HEADER_BYTES)
+    let mut dec_homo = chunk_mixed_empty()
+    let _ = result.unwrap(decode_chunk_wire_into(wire_homo, dummy, mut rle_scratch, mut dec_homo))
+    for y in 0u64 .. 32u64 {
+        for x in 0u64 .. 32u64 {
+            assert(dec_homo.occ_l0[(y << 5) | x] == 0xFFFFFFFFu32)
+        }
+    }
+    assert(dec_homo.and_l2 == 0xFFu8 && dec_homo.occ_l2 == 0xFFu8 && dec_homo.solid_sides == 0x3Fu8)
+    Ok(())
+}

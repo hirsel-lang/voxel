@@ -1,0 +1,708 @@
+// Storage: 32^3 chunks with L0 occupancy bitset, L1/L2 OR pyramid,
+// A1 L1/L2 AND pyramid, A3 15-bit face-pair air connectivity, materials,
+// lazy 2-bit damage nibbles, homogeneous elision, and deterministic World storage.
+pub const CHUNK_SIZE: u64 = 32
+
+pub const CHUNK_SHIFT: u32 = 5
+
+pub const CHUNK_MASK: u64 = 31
+
+pub const CHUNK_COLS: u64 = 1024
+
+pub const CHUNK_VOXELS: u64 = 32768
+
+pub const BRICK_SIZE: u64 = 4
+
+pub const BRICKS_PER_AXIS: u64 = 8
+
+pub const BRICKS_PER_CHUNK: u64 = 512
+
+// Face directions: 0:+Y, 1:-Y, 2:+X, 3:-X, 4:+Z, 5:-Z.
+pub const FACE_PY: u8 = 0
+
+pub const FACE_NY: u8 = 1
+
+pub const FACE_PX: u8 = 2
+
+pub const FACE_NX: u8 = 3
+
+pub const FACE_PZ: u8 = 4
+
+pub const FACE_NZ: u8 = 5
+
+pub const HOMO_MIXED: u8 = 0
+
+pub const HOMO_AIR: u8 = 255
+
+pub const MAT_AIR: u8 = 0
+
+pub const AIR_VIS_ALL: u16 = 0x7FFF
+
+const FULL_U32: u32 = 0xFFFFFFFF
+
+const FULL_U64: u64 = 0xFFFFFFFFFFFFFFFF
+
+const OCT_X0_MASK: u64 = 0x0F0F0F0F0F0F0F0F
+
+const OCT_X1_MASK: u64 = 0xF0F0F0F0F0F0F0F0
+
+const OCT_Y0_MASK: u64 = 0x00000000FFFFFFFF
+
+const OCT_Y1_MASK: u64 = 0xFFFFFFFF00000000
+
+/// Integer chunk coordinates in world chunk space.
+pub type ChunkCoord: key + send + cross + codec {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+/// Integer voxel coordinates in world voxel space.
+pub type VoxelCoord: key + send + cross + codec {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+/// Caller-supplied per-material properties for structural collapse (A2), meshing, and acoustics (A8).
+pub type MaterialTable: key + send + cross {
+    // Structural span limit in 4x4x4 bricks (0 = cannot carry support).
+    span_bricks: Inline[u8, 256],
+    // True for materials that anchor the support tree at level 0.
+    is_grounded: Inline[bool, 256],
+    // Acoustic occlusion weight in fixed-point 8.8 (256 = 1.0 per voxel).
+    acoustic_weight_fp: Inline[u16, 256],
+    // Emissive flag for Quad8 bit 30.
+    emissive: Inline[bool, 256],
+    // Palette tint id (0..15) for Quad8.
+    tint_id: Inline[u8, 256],
+}
+
+/// Construct a generic MaterialTable where material 0 is air and materials 1..255
+/// start with caller-chosen uniform defaults.
+pub fn material_table_new(default_span_bricks: u8, default_acoustic_weight_fp: u16) ->
+    MaterialTable noalloc {
+    let mut span_bricks: Inline[u8, 256] =[default_span_bricks; 256]
+    let is_grounded: Inline[bool, 256] =[false; 256]
+    let mut acoustic_weight_fp: Inline[u16, 256] =[default_acoustic_weight_fp; 256]
+    let emissive: Inline[bool, 256] =[false; 256]
+    let tint_id: Inline[u8, 256] =[0; 256]
+    span_bricks[0] = 0
+    acoustic_weight_fp[0] = 0
+    MaterialTable(
+        span_bricks,
+        is_grounded,
+        acoustic_weight_fp,
+        emissive,
+        tint_id,
+    )
+}
+
+/// Configure properties for a single non-air material id (1..=255).
+pub fn material_set(
+    mut mats: MaterialTable,
+    id: u8,
+    span_bricks: u8,
+    is_grounded: bool,
+    acoustic_weight_fp: u16,
+    emissive: bool,
+    tint_id: u8,
+) noalloc {
+    if id == MAT_AIR {
+        return
+    }
+    let idx: u64 = int.widen(id)
+    mats.span_bricks[idx] = span_bricks
+    mats.is_grounded[idx] = is_grounded
+    mats.acoustic_weight_fp[idx] = acoustic_weight_fp
+    mats.emissive[idx] = emissive
+    mats.tint_id[idx] = tint_id & 0xFu8
+}
+
+/// A 32^3 voxel chunk with L0 occupancy, L1/L2 OR and AND pyramids,
+/// A3 15-bit face-pair air connectivity, 6-bit solid_sides, materials, and lazy damage.
+pub type Chunk: send + cross {
+    // L0: 1024 x u32 when mixed (col = (y << 5) | x, bit z is solid), len == 0 if homogeneous.
+    occ_l0: List[u32],
+    // L1 OR pyramid: bit ((by << 3) | bx) of occ_l1[bz] == 1 iff ANY voxel in 4^3 brick is solid.
+    occ_l1: Inline[u64, 8],
+    // L2 OR pyramid: bit ((oz << 2) | (oy << 1) | ox) == 1 iff ANY voxel in 16^3 octant is solid.
+    occ_l2: u8,
+    // A1 L1 AND pyramid: bit ((by << 3) | bx) of and_l1[bz] == 1 iff EVERY voxel in 4^3 brick is solid.
+    and_l1: Inline[u64, 8],
+    // A1 L2 AND pyramid: bit ((oz << 2) | (oy << 1) | ox) == 1 iff EVERY voxel in 16^3 octant is solid.
+    and_l2: u8,
+    // A3 15-bit face-pair air connectivity mask.
+    air_vis: u16,
+    // 6-bit boundary face solid mask: bit d == 1 iff entire 32x32 face d is solid.
+    solid_sides: u8,
+    // 0 = mixed, 1..254 = homogeneous solid material, 255 = homogeneous air.
+    homogeneous_mat: u8,
+    // Column-major materials indexed ((y << 10) | (x << 5) | z), len == 0 if homogeneous.
+    materials: List[u8],
+    // Lazy 2-bit damage nibbles (8192 B), len == 0 until chunk takes partial damage.
+    damage_2b: List[u8],
+    // Per-chunk monotonic revision.
+    rev: u32,
+}
+
+/// Deterministic chunk container with O(1) lookup and stable slot ordering.
+pub type World: send {
+    chunks: List[Chunk],
+    coords: List[ChunkCoord],
+    index: Map[ChunkCoord, u64],
+}
+
+pub fn opposite_face(face: u8) -> u8 noalloc {
+    face ^ 1u8
+}
+
+pub fn col_index(x: u64, y: u64) -> u64 noalloc {
+    (y << 5) | x
+}
+
+pub fn mat_index(x: u64, y: u64, z: u64) -> u64 noalloc {
+    (y << 10) | (x << 5) | z
+}
+
+pub fn brick_index(bx: u64, by: u64, bz: u64) -> u64 noalloc {
+    (bz << 6) | (by << 3) | bx
+}
+
+pub fn floor_div32(v: i32) -> i32 noalloc {
+    v >> 5i32
+}
+
+pub fn local_mod32(v: i32) -> u64 noalloc {
+    let u: u32 = int.truncate(v)
+    int.widen(u & 31u32)
+}
+
+pub fn voxel_to_chunk(wx: i32, wy: i32, wz: i32) -> ChunkCoord noalloc {
+    ChunkCoord(x: floor_div32(wx), y: floor_div32(wy), z: floor_div32(wz))
+}
+
+fn split_by3(v: u64) -> u64 noalloc {
+    let mut x = v & 0x1FFFFF
+    x = (x | (x << 32)) & 0x001F00000000FFFF
+    x = (x | (x << 16)) & 0x001F0000FF0000FF
+    x = (x | (x << 8)) & 0x100F00F00F00F00F
+    x = (x | (x << 4)) & 0x10C30C30C30C30C3
+    x = (x | (x << 2)) & 0x1249249249249249
+    x
+}
+
+/// Deterministic 3D Morton code for sorting chunks across architectures.
+pub fn chunk_morton(c: ChunkCoord) -> u64 noalloc {
+    let x32: u32 = int.truncate(c.x)
+    let y32: u32 = int.truncate(c.y)
+    let z32: u32 = int.truncate(c.z)
+    let ux: u64 = int.widen(int.wrapping_add(x32, 0x00100000u32))
+    let uy: u64 = int.widen(int.wrapping_add(y32, 0x00100000u32))
+    let uz: u64 = int.widen(int.wrapping_add(z32, 0x00100000u32))
+    split_by3(ux) | (split_by3(uy) << 1) | (split_by3(uz) << 2)
+}
+
+/// Construct a homogeneous air chunk (zero payload bytes allocated).
+pub fn chunk_air() -> Chunk noalloc {
+    Chunk(
+        occ_l0: list.new(),
+        occ_l1: [0; 8],
+        occ_l2: 0,
+        and_l1: [0; 8],
+        and_l2: 0,
+        air_vis: AIR_VIS_ALL,
+        solid_sides: 0,
+        homogeneous_mat: HOMO_AIR,
+        materials: list.new(),
+        damage_2b: list.new(),
+        rev: 0,
+    )
+}
+
+/// Construct a homogeneous solid chunk of material `mat` (1..=254).
+pub fn chunk_solid(mat: u8) -> Chunk noalloc {
+    if mat == MAT_AIR || mat == HOMO_AIR {
+        return chunk_air()
+    }
+    Chunk(
+        occ_l0: list.new(),
+        occ_l1: [FULL_U64; 8],
+        occ_l2: 0xFF,
+        and_l1: [FULL_U64; 8],
+        and_l2: 0xFF,
+        air_vis: 0,
+        solid_sides: 0x3F,
+        homogeneous_mat: mat,
+        materials: list.new(),
+        damage_2b: list.new(),
+        rev: 0,
+    )
+}
+
+/// Construct an already-materialized empty mixed chunk (preallocated for zero-alloc edits).
+pub fn chunk_mixed_empty() -> Chunk {
+    let mut occ_l0: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut occ_l0, CHUNK_COLS, 0)
+    let mut materials: List[u8] = list.with_capacity(CHUNK_VOXELS)
+    list.fill(mut materials, CHUNK_VOXELS, 0)
+    Chunk(
+        occ_l0: take occ_l0,
+        occ_l1: [0; 8],
+        occ_l2: 0,
+        and_l1: [0; 8],
+        and_l2: 0,
+        air_vis: AIR_VIS_ALL,
+        solid_sides: 0,
+        homogeneous_mat: HOMO_MIXED,
+        materials: take materials,
+        damage_2b: list.new(),
+        rev: 0,
+    )
+}
+
+/// Expand a homogeneous chunk into its mixed 36 KiB representation in place.
+pub fn chunk_materialize(mut c: Chunk) {
+    if c.homogeneous_mat == HOMO_MIXED {
+        return
+    }
+    let is_air = c.homogeneous_mat == HOMO_AIR
+    let fill_occ: u32 = if is_air {
+        0
+    } else {
+        FULL_U32
+    }
+    let fill_mat: u8 = if is_air {
+        0
+    } else {
+        c.homogeneous_mat
+    }
+    if list.capacity(c.occ_l0) < CHUNK_COLS {
+        list.reserve(mut c.occ_l0, CHUNK_COLS - list.len(c.occ_l0))
+    }
+    list.clear(mut c.occ_l0)
+    list.fill(mut c.occ_l0, CHUNK_COLS, fill_occ)
+    if list.capacity(c.materials) < CHUNK_VOXELS {
+        list.reserve(mut c.materials, CHUNK_VOXELS - list.len(c.materials))
+    }
+    list.clear(mut c.materials)
+    list.fill(mut c.materials, CHUNK_VOXELS, fill_mat)
+    c.homogeneous_mat = HOMO_MIXED
+}
+
+/// Read solid occupancy at local (x, y, z) in 0..31.
+pub fn chunk_is_solid(c: Chunk, x: u64, y: u64, z: u64) -> bool noalloc {
+    if c.homogeneous_mat != HOMO_MIXED {
+        return c.homogeneous_mat != HOMO_AIR
+    }
+    let shift: u32 = int.truncate(z)
+    ((c.occ_l0[(y << 5) | x] >> shift) & 1u32) != 0
+}
+
+/// Read material at local (x, y, z) in 0..31 (0 = air).
+pub fn chunk_material(c: Chunk, x: u64, y: u64, z: u64) -> u8 noalloc {
+    if c.homogeneous_mat == HOMO_AIR {
+        return MAT_AIR
+    }
+    if c.homogeneous_mat != HOMO_MIXED {
+        return c.homogeneous_mat
+    }
+    c.materials[mat_index(x, y, z)]
+}
+
+/// Read 2-bit damage tier (0..3) at local (x, y, z).
+pub fn chunk_damage(c: Chunk, x: u64, y: u64, z: u64) -> u8 noalloc {
+    if list.len(c.damage_2b) == 0 {
+        return 0
+    }
+    let idx = mat_index(x, y, z)
+    let byte = c.damage_2b[idx >> 2]
+    let shift: u8 = int.truncate((idx & 3) << 1)
+    (byte >> shift) & 3u8
+}
+
+/// Read the 32-bit Z-column occupancy word for local (x, y).
+pub fn chunk_col_occ(c: Chunk, x: u64, y: u64) -> u32 noalloc {
+    if c.homogeneous_mat == HOMO_AIR {
+        return 0
+    }
+    if c.homogeneous_mat != HOMO_MIXED {
+        return FULL_U32
+    }
+    c.occ_l0[(y << 5) | x]
+}
+
+/// Extract a 4x4x4 brick as a 64-bit word.
+/// Bit index = (dy << 4) | (dx << 2) | dz, where dx, dy, dz in 0..3.
+pub fn chunk_brick_bits(c: Chunk, bx: u64, by: u64, bz: u64) -> u64 noalloc {
+    if c.homogeneous_mat == HOMO_AIR {
+        return 0
+    }
+    if c.homogeneous_mat != HOMO_MIXED {
+        return FULL_U64
+    }
+    let z_shift: u32 = int.truncate(bz << 2)
+    let x0 = bx << 2
+    let y0 = by << 2
+    let mut bits: u64 = 0
+    for dy in 0u64 .. 4u64 {
+        let row = (y0 + dy) << 5
+        let base_shift = dy << 4
+        let n0: u64 = int.widen((c.occ_l0[row | x0] >> z_shift) & 0xFu32)
+        let n1: u64 = int.widen((c.occ_l0[row | (x0 + 1)] >> z_shift) & 0xFu32)
+        let n2: u64 = int.widen((c.occ_l0[row | (x0 + 2)] >> z_shift) & 0xFu32)
+        let n3: u64 = int.widen((c.occ_l0[row | (x0 + 3)] >> z_shift) & 0xFu32)
+        let slice = n0 | (n1 << 4) | (n2 << 8) | (n3 << 12)
+        bits = bits | (slice << base_shift)
+    }
+    bits
+}
+
+/// Query L1 OR bit for brick (bx, by, bz) in 0..7.
+pub fn chunk_l1_or(c: Chunk, bx: u64, by: u64, bz: u64) -> bool noalloc {
+    ((c.occ_l1[bz] >> ((by << 3) | bx)) & 1u64) != 0
+}
+
+/// Query A1 L1 AND bit for brick (bx, by, bz) in 0..7.
+pub fn chunk_l1_and(c: Chunk, bx: u64, by: u64, bz: u64) -> bool noalloc {
+    ((c.and_l1[bz] >> ((by << 3) | bx)) & 1u64) != 0
+}
+
+/// Query L2 OR bit for 16^3 octant (ox, oy, oz) in 0..1.
+pub fn chunk_l2_or(c: Chunk, ox: u64, oy: u64, oz: u64) -> bool noalloc {
+    let bit: u8 = int.truncate((oz << 2) | (oy << 1) | ox)
+    ((c.occ_l2 >> bit) & 1u8) != 0
+}
+
+/// Query A1 L2 AND bit for 16^3 octant (ox, oy, oz) in 0..1.
+pub fn chunk_l2_and(c: Chunk, ox: u64, oy: u64, oz: u64) -> bool noalloc {
+    let bit: u8 = int.truncate((oz << 2) | (oy << 1) | ox)
+    ((c.and_l2 >> bit) & 1u8) != 0
+}
+
+fn octant_xy_mask(ox: u64, oy: u64) -> u64 noalloc {
+    let xm = if ox == 0 {
+        OCT_X0_MASK
+    } else {
+        OCT_X1_MASK
+    }
+    let ym = if oy == 0 {
+        OCT_Y0_MASK
+    } else {
+        OCT_Y1_MASK
+    }
+    xm & ym
+}
+
+/// Recompute the L2 OR and AND bits for octant (ox, oy, oz) from L1.
+pub fn update_octant_l2(mut c: Chunk, ox: u64, oy: u64, oz: u64) noalloc {
+    let mask = octant_xy_mask(ox, oy)
+    let bz0 = oz << 2
+    let or_acc = (c.occ_l1[bz0] | c.occ_l1[bz0 + 1] | c.occ_l1[bz0 + 2] | c.occ_l1[bz0 + 3]) & mask
+    let and_acc = (c.and_l1[bz0] & c.and_l1[bz0 + 1] & c.and_l1[bz0 + 2] & c.and_l1[bz0 + 3]) & mask
+    let bit: u8 = int.truncate((oz << 2) | (oy << 1) | ox)
+    let bit_mask: u8 = 1u8 << bit
+    if or_acc != 0 {
+        c.occ_l2 = c.occ_l2 | bit_mask
+    } else {
+        c.occ_l2 = c.occ_l2 & ~bit_mask
+    }
+    if and_acc == mask {
+        c.and_l2 = c.and_l2 | bit_mask
+    } else {
+        c.and_l2 = c.and_l2 & ~bit_mask
+    }
+}
+
+/// Update L1 OR, A1 L1 AND, L2 OR, and A1 L2 AND for brick (bx, by, bz) in O(1) (noalloc).
+pub fn update_brick_mips(mut c: Chunk, bx: u64, by: u64, bz: u64) noalloc {
+    let bits = chunk_brick_bits(c, bx, by, bz)
+    let l1_bit = 1u64 << ((by << 3) | bx)
+    if bits != 0 {
+        c.occ_l1[bz] = c.occ_l1[bz] | l1_bit
+    } else {
+        c.occ_l1[bz] = c.occ_l1[bz] & ~l1_bit
+    }
+    // A1: AND bit is set iff every voxel in the 4x4x4 brick is solid (one compare vs all-ones).
+    if bits == FULL_U64 {
+        c.and_l1[bz] = c.and_l1[bz] | l1_bit
+    } else {
+        c.and_l1[bz] = c.and_l1[bz] & ~l1_bit
+    }
+    update_octant_l2(mut c, bx >> 2, by >> 2, bz >> 2)
+}
+
+/// Recompute the 6-bit solid_sides boundary face mask from L0.
+pub fn recompute_solid_sides(mut c: Chunk) noalloc {
+    if c.homogeneous_mat == HOMO_AIR {
+        c.solid_sides = 0
+        return
+    }
+    if c.homogeneous_mat != HOMO_MIXED {
+        c.solid_sides = 0x3F
+        return
+    }
+    let mut py_all: u32 = FULL_U32
+    let mut ny_all: u32 = FULL_U32
+    let mut px_all: u32 = FULL_U32
+    let mut nx_all: u32 = FULL_U32
+    let mut pz_solid = true
+    let mut nz_solid = true
+    for i in 0u64 .. 32u64 {
+        py_all = py_all & c.occ_l0[(31 << 5) | i]
+        ny_all = ny_all & c.occ_l0[i]
+        px_all = px_all & c.occ_l0[(i << 5) | 31]
+        nx_all = nx_all & c.occ_l0[i << 5]
+    }
+    for col in 0u64 .. CHUNK_COLS {
+        let w = c.occ_l0[col]
+        if (w & 0x80000000u32) == 0 {
+            pz_solid = false
+        }
+        if (w & 1u32) == 0 {
+            nz_solid = false
+        }
+        if !pz_solid && !nz_solid {
+            break
+        }
+    }
+    let mut mask: u8 = 0
+    if py_all == FULL_U32 {
+        mask = mask | (1u8 << FACE_PY)
+    }
+    if ny_all == FULL_U32 {
+        mask = mask | (1u8 << FACE_NY)
+    }
+    if px_all == FULL_U32 {
+        mask = mask | (1u8 << FACE_PX)
+    }
+    if nx_all == FULL_U32 {
+        mask = mask | (1u8 << FACE_NX)
+    }
+    if pz_solid {
+        mask = mask | (1u8 << FACE_PZ)
+    }
+    if nz_solid {
+        mask = mask | (1u8 << FACE_NZ)
+    }
+    c.solid_sides = mask
+}
+
+/// Recompute all L1/L2 OR and AND mips and solid_sides from L0 (noalloc).
+pub fn recompute_chunk_mips(mut c: Chunk) noalloc {
+    if c.homogeneous_mat == HOMO_AIR {
+        c.occ_l1 =[0; 8]
+        c.occ_l2 = 0
+        c.and_l1 =[0; 8]
+        c.and_l2 = 0
+        c.solid_sides = 0
+        c.air_vis = AIR_VIS_ALL
+        return
+    }
+    if c.homogeneous_mat != HOMO_MIXED {
+        c.occ_l1 =[FULL_U64; 8]
+        c.occ_l2 = 0xFF
+        c.and_l1 =[FULL_U64; 8]
+        c.and_l2 = 0xFF
+        c.solid_sides = 0x3F
+        c.air_vis = 0
+        return
+    }
+    for bz in 0u64 .. 8u64 {
+        let mut or_word: u64 = 0
+        let mut and_word: u64 = 0
+        for by in 0u64 .. 8u64 {
+            for bx in 0u64 .. 8u64 {
+                let bits = chunk_brick_bits(c, bx, by, bz)
+                let l1_bit = 1u64 << ((by << 3) | bx)
+                if bits != 0 {
+                    or_word = or_word | l1_bit
+                }
+                if bits == FULL_U64 {
+                    and_word = and_word | l1_bit
+                }
+            }
+        }
+        c.occ_l1[bz] = or_word
+        c.and_l1[bz] = and_word
+    }
+    for oz in 0u64 .. 2u64 {
+        for oy in 0u64 .. 2u64 {
+            for ox in 0u64 .. 2u64 {
+                update_octant_l2(mut c, ox, oy, oz)
+            }
+        }
+    }
+    recompute_solid_sides(mut c)
+}
+
+/// Mutate a single voxel in a materialized chunk and maintain L0/L1/L2 OR+AND mips & solid_sides.
+/// Returns true iff occupancy or material changed. Allocates nothing when chunk is already mixed.
+pub fn chunk_set_voxel_mixed(mut c: Chunk, x: u64, y: u64, z: u64, mat: u8) -> bool noalloc {
+    let idx = mat_index(x, y, z)
+    let old_mat = c.materials[idx]
+    if old_mat == mat {
+        return false
+    }
+    c.materials[idx] = mat
+    let col = col_index(x, y)
+    let z_shift: u32 = int.truncate(z)
+    let z_bit: u32 = 1u32 << z_shift
+    let was_solid = (c.occ_l0[col] & z_bit) != 0
+    let now_solid = mat != MAT_AIR
+    if was_solid != now_solid {
+        if now_solid {
+            c.occ_l0[col] = c.occ_l0[col] | z_bit
+        } else {
+            c.occ_l0[col] = c.occ_l0[col] & ~z_bit
+            // Fast O(1) boundary face clearing on carve.
+            if y == 31 {
+                c.solid_sides = c.solid_sides & ~(1u8 << FACE_PY)
+            }
+            if y == 0 {
+                c.solid_sides = c.solid_sides & ~(1u8 << FACE_NY)
+            }
+            if x == 31 {
+                c.solid_sides = c.solid_sides & ~(1u8 << FACE_PX)
+            }
+            if x == 0 {
+                c.solid_sides = c.solid_sides & ~(1u8 << FACE_NX)
+            }
+            if z == 31 {
+                c.solid_sides = c.solid_sides & ~(1u8 << FACE_PZ)
+            }
+            if z == 0 {
+                c.solid_sides = c.solid_sides & ~(1u8 << FACE_NZ)
+            }
+        }
+        update_brick_mips(mut c, x >> 2, y >> 2, z >> 2)
+        if now_solid && (x == 0 || x == 31 || y == 0 || y == 31 || z == 0 || z == 31) {
+            recompute_solid_sides(mut c)
+        }
+    }
+    true
+}
+
+/// Set a voxel in any chunk (materializing if homogeneous and changing).
+pub fn chunk_set_voxel(mut c: Chunk, x: u64, y: u64, z: u64, mat: u8) -> bool {
+    if c.homogeneous_mat == HOMO_AIR && mat == MAT_AIR {
+        return false
+    }
+    if c.homogeneous_mat != HOMO_MIXED && c.homogeneous_mat == mat {
+        return false
+    }
+    if c.homogeneous_mat != HOMO_MIXED {
+        chunk_materialize(mut c)
+    }
+    let changed = chunk_set_voxel_mixed(mut c, x, y, z, mat)
+    if changed {
+        c.rev = int.wrapping_add(c.rev, 1)
+    }
+    changed
+}
+
+/// Set 2-bit damage tier (0..3) at local (x, y, z), lazily allocating damage_2b if needed.
+pub fn chunk_set_damage(mut c: Chunk, x: u64, y: u64, z: u64, tier: u8) {
+    let clamped = tier & 3u8
+    if list.len(c.damage_2b) == 0 {
+        if clamped == 0 {
+            return
+        }
+        list.reserve(mut c.damage_2b, 8192)
+        list.fill(mut c.damage_2b, 8192, 0)
+    }
+    let idx = mat_index(x, y, z)
+    let byte_idx = idx >> 2
+    let shift: u8 = int.truncate((idx & 3) << 1)
+    let clear_mask: u8 = ~(3u8 << shift)
+    c.damage_2b[byte_idx] = (c.damage_2b[byte_idx] & clear_mask) | (clamped << shift)
+}
+
+/// Create an empty World.
+pub fn world_new() -> World noalloc {
+    World(chunks: list.new(), coords: list.new(), index: map.new())
+}
+
+/// Number of chunks stored in the World.
+pub fn world_chunk_count(w: World) -> u64 noalloc {
+    list.len(w.chunks)
+}
+
+/// Look up a chunk's slot index in World (no heap allocation).
+pub fn world_chunk_slot(w: World, coord: ChunkCoord) -> Option[u64] {
+    option.copied(map.get(w.index, coord))
+}
+
+/// Insert or replace a chunk at `coord`, returning its slot index.
+pub fn world_set_chunk(mut w: World, coord: ChunkCoord, take chunk: Chunk) -> u64 {
+    let existing = option.copied(map.get(w.index, coord))
+    match existing {
+        Some(slot) => {
+            let _ = list.set(mut w.chunks, slot, take chunk)
+            slot
+        },
+        None => {
+            let slot = list.len(w.chunks)
+            list.push(mut w.chunks, take chunk)
+            list.push(mut w.coords, coord)
+            let _ = map.insert(mut w.index, coord, slot)
+            slot
+        },
+    }
+}
+
+/// Ensure a materialized mixed chunk exists at `coord` and return its slot.
+pub fn world_ensure_mixed_chunk(mut w: World, coord: ChunkCoord) -> u64 {
+    let existing = option.copied(map.get(w.index, coord))
+    match existing {
+        Some(slot) => {
+            chunk_materialize(mut w.chunks[slot])
+            slot
+        },
+        None => {
+            let empty = chunk_mixed_empty()
+            world_set_chunk(mut w, coord, take empty)
+        },
+    }
+}
+
+/// Query solid occupancy in World coordinates (missing chunks are air).
+pub fn world_is_solid(w: World, wx: i32, wy: i32, wz: i32) -> bool {
+    let coord = voxel_to_chunk(wx, wy, wz)
+    let existing = option.copied(map.get(w.index, coord))
+    match existing {
+        Some(slot) => chunk_is_solid(w.chunks[slot], local_mod32(wx), local_mod32(wy), local_mod32(
+            wz)),
+        None => false,
+    }
+}
+
+/// Query material in World coordinates (missing chunks are MAT_AIR).
+pub fn world_material(w: World, wx: i32, wy: i32, wz: i32) -> u8 {
+    let coord = voxel_to_chunk(wx, wy, wz)
+    let existing = option.copied(map.get(w.index, coord))
+    match existing {
+        Some(slot) => chunk_material(w.chunks[slot], local_mod32(wx), local_mod32(wy), local_mod32(
+            wz)),
+        None => MAT_AIR,
+    }
+}
+
+/// Set a voxel in World coordinates, creating or materializing the chunk as needed.
+pub fn world_set_voxel(mut w: World, wx: i32, wy: i32, wz: i32, mat: u8) -> bool {
+    let coord = voxel_to_chunk(wx, wy, wz)
+    let existing = option.copied(map.get(w.index, coord))
+    match existing {
+        Some(slot) => chunk_set_voxel(mut w.chunks[slot], local_mod32(wx), local_mod32(wy),
+            local_mod32(wz), mat),
+        None => {
+            if mat == MAT_AIR {
+                return false
+            }
+            let empty = chunk_mixed_empty()
+            let slot = world_set_chunk(mut w, coord, take empty)
+            chunk_set_voxel(mut w.chunks[slot], local_mod32(wx), local_mod32(wy), local_mod32(wz),
+                mat)
+        },
+    }
+}

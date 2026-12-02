@@ -1,0 +1,1157 @@
+// A2 Structural collapse: bounded-depth Even-Shiloach (1981) brick support tree.
+// Nodes are exact `(brick, component)` pairs extracted via 64-bit intra-brick bit-flood.
+// Two adjacent brick components connect iff their 16-bit face patterns intersect (`fa & fb != 0`).
+// Runs inside `bound steps` via a task-local Cell so every machine suspends at the exact
+// same step and resumes identically without heap allocation under `bound bytes 0`.
+pub const UNREACHABLE_LEVEL: u16 = 0xFFFF
+
+pub const NO_NODE: u32 = 0xFFFFFFFF
+
+pub const MAX_COLLAPSE_DEPTH: u64 = 64
+
+// 64-bit intra-brick bit-flood masks for bit index `(dy << 4) | (dx << 2) | dz`.
+const BRICK_NOT_Z0: u64 = 0xEEEEEEEEEEEEEEEE
+
+const BRICK_NOT_Z3: u64 = 0x7777777777777777
+
+const BRICK_NOT_X0: u64 = 0xFFF0FFF0FFF0FFF0
+
+const BRICK_NOT_X3: u64 = 0x0FFF0FFF0FFF0FFF
+
+const PHASE_SCAN: u8 = 0
+
+const PHASE_NOTIFY: u8 = 1
+
+/// One `(brick, component)` node in the Even-Shiloach support tree.
+pub type SupportNode: key + send + cross {
+    chunk_slot: u32,
+    chunk_coord: ChunkCoord,
+    brick_idx: u16,
+    comp_idx: u8,
+    alive: bool,
+    grounded: bool,
+    max_span: u16,
+    level: u16,
+    parent_node: u32,
+    // Exact 64-bit voxel occupancy mask for this connected component inside its 4x4x4 brick.
+    bits: u64,
+    // Exact 16-bit boundary face masks (0:+Y, 1:-Y, 2:+X, 3:-X, 4:+Z, 5:-Z).
+    // Opposite faces share identical 2D bit indexing so adjacency is `(fa & fb) != 0`.
+    faces: Inline[u16, 6],
+    // Linked list of components belonging to the same brick (NO_NODE = end).
+    next_in_brick: u32,
+}
+
+/// Result of one budgeted `collapse_step` tick.
+pub type CollapseTickResult: key + send + cross {
+    converged: bool,
+    suspended_out_of_time: bool,
+    detached_components: u32,
+    cleared_voxels: u32,
+    debris_clusters: u32,
+}
+
+type CollapseInner {
+    ground_y: i32,
+    max_depth: u16,
+    nodes: List[SupportNode],
+    free_nodes: List[u32],
+    // Precomputed 6-neighbor chunk slots per chunk slot (O(1) array lookup, zero map hashing!).
+    chunk_neighbors: List[Inline[u32, 6]],
+    brick_heads: List[u32],
+    bucket_buf: List[u32],
+    bucket_cap: u64,
+    bucket_head: Inline[u64, 65],
+    bucket_tail: Inline[u64, 65],
+    bucket_len: Inline[u64, 65],
+    in_queue: List[u8],
+    in_detached: List[u8],
+    detached: List[u32],
+    comp_bits_scratch: Inline[u64, 32],
+    sort_keys: List[u64],
+    cur_level: u64,
+    phase: u8,
+    notify_node: u32,
+    notify_dir: u8,
+    next_seq: u16,
+}
+
+/// Preallocated Even-Shiloach structural integrity solver.
+/// Wraps its state in a task-local Cell so `bound steps` suspends deterministically
+/// while preserving progress and admitting ZERO heap bytes under `bound bytes 0`.
+pub opaque type CollapseSolver {
+    state: Cell[CollapseInner],
+}
+
+/// 64-bit intra-brick 6-connected bit-flood starting from `seed` within `solid`.
+pub fn brick_flood_64(seed: u64, solid: u64) -> u64 noalloc {
+    let mut cur = seed & solid
+    if cur == 0 {
+        return 0
+    }
+    loop {
+        let spread = cur | ((cur << 1u64) & BRICK_NOT_Z0) | ((cur >> 1u64) & BRICK_NOT_Z3) |
+            ((cur << 4u64) & BRICK_NOT_X0) | ((cur >> 4u64) & BRICK_NOT_X3) | (cur << 16u64) |
+            (cur >> 16u64)
+        let next = spread & solid
+        if next == cur {
+            return cur
+        }
+        cur = next
+    }
+}
+
+/// Extract the 6 exact 16-bit face patterns for a component bitmask `comp_bits: u64`.
+/// Indexing guarantees opposite faces match bit-for-bit:
+///   +Y / -Y: bit `(dx << 2) | dz`
+///   +X / -X: bit `(dy << 2) | dz`
+///   +Z / -Z: bit `(dy << 2) | dx`
+pub fn brick_component_faces(comp_bits: u64) -> Inline[u16, 6] noalloc {
+    let mut faces: Inline[u16, 6] =[0; 6]
+    faces[0] = int.truncate(comp_bits >> 48u64)
+    faces[1] = int.truncate(comp_bits & 0xFFFFu64)
+    let mut f_px: u16 = 0
+    let mut f_nx: u16 = 0
+    for dy in 0u64 .. 4u64 {
+        let dy_shift = dy << 4
+        let out_shift: u16 = int.truncate(dy << 2)
+        let px_nib: u16 = int.truncate((comp_bits >> (dy_shift + 12)) & 0xFu64)
+        let nx_nib: u16 = int.truncate((comp_bits >> dy_shift) & 0xFu64)
+        f_px = f_px | (px_nib << out_shift)
+        f_nx = f_nx | (nx_nib << out_shift)
+    }
+    faces[2] = f_px
+    faces[3] = f_nx
+    let mut f_pz: u16 = 0
+    let mut f_nz: u16 = 0
+    for dy in 0u64 .. 4u64 {
+        for dx in 0u64 .. 4u64 {
+            let bit_base = (dy << 4) | (dx << 2)
+            let out_bit: u16 = 1u16 << (int.truncate((dy << 2) | dx) : u16)
+            if ((comp_bits >> (bit_base + 3)) & 1u64) != 0 {
+                f_pz = f_pz | out_bit
+            }
+            if ((comp_bits >> bit_base) & 1u64) != 0 {
+                f_nz = f_nz | out_bit
+            }
+        }
+    }
+    faces[4] = f_pz
+    faces[5] = f_nz
+    faces
+}
+
+/// Decompose a 4x4x4 brick bitmask into its exact 6-connected components.
+/// Returns the number of components written into `out_comps[0..count]`.
+pub fn extract_brick_components(solid: u64, mut out_comps: Inline[u64, 32]) -> u64 noalloc {
+    let mut rem = solid
+    let mut count: u64 = 0
+    while rem != 0 {
+        let tz: u64 = int.widen(int.trailing_zeros(rem))
+        let seed = 1u64 << tz
+        let comp = brick_flood_64(seed, rem)
+        out_comps[count] = comp
+        count += 1
+        rem = rem & ~comp
+    }
+    count
+}
+
+fn component_span_and_grounded(
+    c: Chunk,
+    coord: ChunkCoord,
+    bx: u64,
+    by: u64,
+    bz: u64,
+    comp_bits: u64,
+    ground_y: i32,
+    mats: MaterialTable,
+    global_depth: u16,
+) -> (bool, u16) noalloc {
+    let base_wy = (coord.y << 5i32) + (int.narrow(by << 2) : i32)
+    let x0 = bx << 2
+    let y0 = by << 2
+    let z0 = bz << 2
+    let mut grounded = false
+    let mut best_span: u16 = 0
+    let mut m = comp_bits
+    while m != 0 {
+        let bit: u64 = int.widen(int.trailing_zeros(m))
+        m = m & (m - 1)
+        let dz = bit & 3
+        let dx = (bit >> 2) & 3
+        let dy = bit >> 4
+        let wy = base_wy + (int.narrow(dy) : i32)
+        let mat: u64 = int.widen(chunk_material(c, x0 + dx, y0 + dy, z0 + dz))
+        if wy <= ground_y || mats.is_grounded[mat] {
+            grounded = true
+        }
+        let sp: u16 = int.widen(mats.span_bricks[mat])
+        if sp > best_span {
+            best_span = sp
+        }
+    }
+    let eff_span = if best_span > global_depth {
+        global_depth
+    } else {
+        best_span
+    }
+    (grounded, eff_span)
+}
+
+fn alloc_node_within(mut s: CollapseInner, node: SupportNode) -> u32 noalloc {
+    if let Some(id) = list.pop(mut s.free_nodes) {
+        let idx: u64 = int.widen(id)
+        s.nodes[idx] = node
+        s.in_queue[idx] = 0
+        s.in_detached[idx] = 0
+        return id
+    }
+    if list.len(s.nodes) >= list.capacity(s.nodes) {
+        return NO_NODE
+    }
+    let id: u32 = int.truncate(list.len(s.nodes))
+    let _ = list.push_within(mut s.nodes, node)
+    let idx: u64 = int.widen(id)
+    if idx < list.len(s.in_queue) {
+        s.in_queue[idx] = 0
+        s.in_detached[idx] = 0
+    }
+    id
+}
+
+fn free_node_within(mut s: CollapseInner, id: u32) noalloc {
+    let idx: u64 = int.widen(id)
+    s.nodes[idx].alive = false
+    s.nodes[idx].parent_node = NO_NODE
+    s.nodes[idx].level = UNREACHABLE_LEVEL
+    s.nodes[idx].next_in_brick = NO_NODE
+    s.in_queue[idx] = 0
+    s.in_detached[idx] = 0
+    let _ = list.push_within(mut s.free_nodes, id)
+}
+
+fn bucket_push(mut s: CollapseInner, lvl: u64, node_id: u32) noalloc {
+    if lvl > MAX_COLLAPSE_DEPTH {
+        return
+    }
+    let nidx: u64 = int.widen(node_id)
+    if s.in_queue[nidx] != 0 || s.bucket_len[lvl] >= s.bucket_cap {
+        return
+    }
+    let tail = s.bucket_tail[lvl]
+    s.bucket_buf[lvl * s.bucket_cap + tail] = node_id
+    s.bucket_tail[lvl] = if tail + 1 == s.bucket_cap {
+        0
+    } else {
+        tail + 1
+    }
+    s.bucket_len[lvl] += 1
+    s.in_queue[nidx] = 1
+    if lvl < s.cur_level {
+        s.cur_level = lvl
+    }
+}
+
+fn bucket_peek(s: CollapseInner, lvl: u64) -> u32 noalloc {
+    if s.bucket_len[lvl] == 0 {
+        return NO_NODE
+    }
+    s.bucket_buf[lvl * s.bucket_cap + s.bucket_head[lvl]]
+}
+
+fn bucket_pop(mut s: CollapseInner, lvl: u64) -> u32 noalloc {
+    if s.bucket_len[lvl] == 0 {
+        return NO_NODE
+    }
+    let head = s.bucket_head[lvl]
+    let id = s.bucket_buf[lvl * s.bucket_cap + head]
+    s.bucket_head[lvl] = if head + 1 == s.bucket_cap {
+        0
+    } else {
+        head + 1
+    }
+    s.bucket_len[lvl] -= 1
+    let nidx: u64 = int.widen(id)
+    s.in_queue[nidx] = 0
+    id
+}
+
+fn mark_detached(mut s: CollapseInner, node_id: u32) noalloc {
+    let idx: u64 = int.widen(node_id)
+    if s.in_detached[idx] == 0 {
+        s.in_detached[idx] = 1
+        let _ = list.push_within(mut s.detached, node_id)
+    }
+}
+
+fn brick_head_index(chunk_slot: u32, brick_idx: u16) -> u64 noalloc {
+    let cs_u: u64 = int.widen(chunk_slot)
+    let bi_u: u64 = int.widen(brick_idx)
+    cs_u * BRICKS_PER_CHUNK + bi_u
+}
+
+// O(1) neighbor brick lookup using precomputed chunk_neighbors table (zero hashing, noalloc!).
+fn neighbor_brick_fast(
+    chunk_neighbors: List[Inline[u32, 6]],
+    chunk_slot: u32,
+    brick_idx: u16,
+    dir: u8,
+) -> (u32, u16) noalloc {
+    let bi: u64 = int.widen(brick_idx)
+    let mut bx = bi & 7
+    let mut by = (bi >> 3) & 7
+    let mut bz = (bi >> 6) & 7
+    let mut nslot = chunk_slot
+    if dir == FACE_PY {
+        if by == 7 {
+            by = 0
+            nslot = chunk_neighbors[int.widen(chunk_slot)][0]
+        } else {
+            by += 1
+        }
+    } else if dir == FACE_NY {
+        if by == 0 {
+            by = 7
+            nslot = chunk_neighbors[int.widen(chunk_slot)][1]
+        } else {
+            by -= 1
+        }
+    } else if dir == FACE_PX {
+        if bx == 7 {
+            bx = 0
+            nslot = chunk_neighbors[int.widen(chunk_slot)][2]
+        } else {
+            bx += 1
+        }
+    } else if dir == FACE_NX {
+        if bx == 0 {
+            bx = 7
+            nslot = chunk_neighbors[int.widen(chunk_slot)][3]
+        } else {
+            bx -= 1
+        }
+    } else if dir == FACE_PZ {
+        if bz == 7 {
+            bz = 0
+            nslot = chunk_neighbors[int.widen(chunk_slot)][4]
+        } else {
+            bz += 1
+        }
+    } else {
+        if bz == 0 {
+            bz = 7
+            nslot = chunk_neighbors[int.widen(chunk_slot)][5]
+        } else {
+            bz -= 1
+        }
+    }
+    if nslot == NO_NODE {
+        return (NO_NODE, 0u16)
+    }
+    let nbi: u16 = int.truncate(brick_index(bx, by, bz))
+    (nslot, nbi)
+}
+
+fn build_chunk_neighbors(w: World) -> List[Inline[u32, 6]] {
+    let n = world_chunk_count(w)
+    let mut out: List[Inline[u32, 6]] = list.with_capacity(n)
+    for slot in 0u64 .. n {
+        let c = w.coords[slot]
+        let mut nb: Inline[u32, 6] =[NO_NODE; 6]
+        let dirs: Inline[(i32, i32, i32), 6] =[
+            (0, 1, 0),
+            (0, -1, 0),
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ]
+        for d in 0u64 .. 6u64 {
+            let (dx, dy, dz) = dirs[d]
+            let nc = ChunkCoord(x: c.x + dx, y: c.y + dy, z: c.z + dz)
+            if let Some(ns) = world_chunk_slot(w, nc) {
+                nb[d] = int.truncate(ns)
+            }
+        }
+        list.push(mut out, nb)
+    }
+    take out
+}
+
+fn collapse_rebuild_initial_tree(mut s: CollapseInner, w: World, mats: MaterialTable) {
+    let n_chunks = world_chunk_count(w)
+    for slot in 0u64 .. n_chunks {
+        let c = w.chunks[slot]
+        if c.homogeneous_mat == HOMO_AIR || c.occ_l2 == 0 {
+            continue
+        }
+        let coord = w.coords[slot]
+        for bz in 0u64 .. 8u64 {
+            let mut l1 = c.occ_l1[bz]
+            while l1 != 0 {
+                let bxy: u64 = int.widen(int.trailing_zeros(l1))
+                l1 = l1 & (l1 - 1)
+                let bx = bxy & 7
+                let by = bxy >> 3
+                let bi: u16 = int.truncate(brick_index(bx, by, bz))
+                let bits = chunk_brick_bits(c, bx, by, bz)
+                let count = extract_brick_components(bits, mut s.comp_bits_scratch)
+                let h_idx = brick_head_index(int.truncate(slot), bi)
+                let mut head_id = NO_NODE
+                for ci in 0u64 .. count {
+                    let cbits = s.comp_bits_scratch[ci]
+                    let faces = brick_component_faces(cbits)
+                    let (grounded, eff_span) = component_span_and_grounded(
+                        c,
+                        coord,
+                        bx,
+                        by,
+                        bz,
+                        cbits,
+                        s.ground_y,
+                        mats,
+                        s.max_depth,
+                    )
+                    let init_lvl: u16 = if grounded {
+                        0u16
+                    } else {
+                        UNREACHABLE_LEVEL
+                    }
+                    let node = SupportNode(
+                        chunk_slot: int.truncate(slot),
+                        chunk_coord: coord,
+                        brick_idx: bi,
+                        comp_idx: int.truncate(ci),
+                        alive: true,
+                        grounded,
+                        max_span: eff_span,
+                        level: init_lvl,
+                        parent_node: NO_NODE,
+                        bits: cbits,
+                        faces,
+                        next_in_brick: head_id,
+                    )
+                    let nid = alloc_node_within(mut s, node)
+                    if nid != NO_NODE {
+                        head_id = nid
+                        if grounded {
+                            bucket_push(mut s, 0, nid)
+                        }
+                    }
+                }
+                s.brick_heads[h_idx] = head_id
+            }
+        }
+    }
+    let max_d_u: u64 = int.widen(s.max_depth)
+    let mut lvl: u64 = 0
+    while lvl <= max_d_u {
+        while s.bucket_len[lvl] > 0 {
+            let u = bucket_pop(mut s, lvl)
+            let unode = s.nodes[int.widen(u)]
+            if !unode.alive {
+                continue
+            }
+            let next_lvl: u16 = int.truncate(lvl + 1)
+            for d_u in 0u64 .. 6u64 {
+                let d: u8 = int.truncate(d_u)
+                let f_u = unode.faces[d_u]
+                if f_u == 0 {
+                    continue
+                }
+                let (nslot, nbi) = neighbor_brick_fast(s.chunk_neighbors, unode.chunk_slot,
+                    unode.brick_idx, d)
+                if nslot == NO_NODE {
+                    continue
+                }
+                let opp_u: u64 = int.widen(opposite_face(d))
+                let mut cur_nb = s.brick_heads[brick_head_index(nslot, nbi)]
+                while cur_nb != NO_NODE {
+                    let nb_idx: u64 = int.widen(cur_nb)
+                    let nb = s.nodes[nb_idx]
+                    if nb.alive && (f_u & nb.faces[opp_u]) != 0 {
+                        if next_lvl < nb.level && next_lvl <= nb.max_span && next_lvl <=
+                            s.max_depth {
+                            s.nodes[nb_idx].level = next_lvl
+                            s.nodes[nb_idx].parent_node = u
+                            bucket_push(mut s, int.widen(next_lvl), cur_nb)
+                        }
+                    }
+                    cur_nb = nb.next_in_brick
+                }
+            }
+        }
+        lvl += 1
+    }
+    for i in 0u64 .. list.len(s.nodes) {
+        if s.nodes[i].alive && s.nodes[i].level == UNREACHABLE_LEVEL {
+            mark_detached(mut s, int.truncate(i))
+        }
+    }
+    s.cur_level = MAX_COLLAPSE_DEPTH + 1
+    s.phase = PHASE_SCAN
+}
+
+/// Allocate and initialize the Even-Shiloach collapse solver over the current World state.
+pub fn collapse_solver_new(
+    w: World,
+    ground_y: i32,
+    max_depth: u16,
+    max_nodes: u64,
+    bucket_cap: u64,
+    mats: MaterialTable,
+) -> CollapseSolver {
+    let md_u: u64 = int.widen(max_depth)
+    let eff_depth: u16 = if md_u > MAX_COLLAPSE_DEPTH {
+        int.truncate(MAX_COLLAPSE_DEPTH)
+    } else {
+        max_depth
+    }
+    let n_chunks = world_chunk_count(w)
+    let brick_slots = n_chunks * BRICKS_PER_CHUNK
+    let mut brick_heads: List[u32] = list.with_capacity(brick_slots)
+    list.fill(mut brick_heads, brick_slots, NO_NODE)
+    let nodes: List[SupportNode] = list.with_capacity(max_nodes)
+    let free_nodes: List[u32] = list.with_capacity(max_nodes)
+    let mut in_queue: List[u8] = list.with_capacity(max_nodes)
+    list.fill(mut in_queue, max_nodes, 0)
+    let mut in_detached: List[u8] = list.with_capacity(max_nodes)
+    list.fill(mut in_detached, max_nodes, 0)
+    let detached: List[u32] = list.with_capacity(max_nodes)
+    let sort_keys: List[u64] = list.with_capacity(max_nodes)
+    let total_bucket_elems = (MAX_COLLAPSE_DEPTH + 1) * bucket_cap
+    let mut bucket_buf: List[u32] = list.with_capacity(total_bucket_elems)
+    list.fill(mut bucket_buf, total_bucket_elems, NO_NODE)
+    let chunk_neighbors = build_chunk_neighbors(w)
+    let mut inner = CollapseInner(
+        ground_y,
+        max_depth: eff_depth,
+        nodes: take nodes,
+        free_nodes: take free_nodes,
+        chunk_neighbors: take chunk_neighbors,
+        brick_heads: take brick_heads,
+        bucket_buf: take bucket_buf,
+        bucket_cap,
+        bucket_head: [0; 65],
+        bucket_tail: [0; 65],
+        bucket_len: [0; 65],
+        in_queue: take in_queue,
+        in_detached: take in_detached,
+        detached: take detached,
+        comp_bits_scratch: [0; 32],
+        sort_keys: take sort_keys,
+        cur_level: 0,
+        phase: PHASE_SCAN,
+        notify_node: NO_NODE,
+        notify_dir: 0,
+        next_seq: 0,
+    )
+    collapse_rebuild_initial_tree(mut inner, w, mats)
+    CollapseSolver(state: cell.new(take inner))
+}
+
+type NotifyArgs {
+    slot: u32,
+    coord: ChunkCoord,
+    bx: u64,
+    by: u64,
+    bz: u64,
+    new_bits: u64,
+    // Pre-extracted per-component grounded/span info (at most 32 components).
+    comp_count: u64,
+    comp_bits: Inline[u64, 32],
+    comp_grounded: Inline[bool, 32],
+    comp_span: Inline[u16, 32],
+}
+
+fn notify_brick_inner(mut s: CollapseInner, take a: NotifyArgs) -> bool noalloc {
+    let bi: u16 = int.truncate(brick_index(a.bx, a.by, a.bz))
+    let h_idx = brick_head_index(a.slot, bi)
+    if h_idx >= list.len(s.brick_heads) {
+        return false
+    }
+    let old_head = s.brick_heads[h_idx]
+    // Intra-brick fast path: 1 old component -> 1 new component with identical 16-bit faces & grounding!
+    if a.comp_count == 1 && old_head != NO_NODE {
+        let old_idx: u64 = int.widen(old_head)
+        let old_node = s.nodes[old_idx]
+        if old_node.alive && old_node.next_in_brick == NO_NODE {
+            let new_faces = brick_component_faces(a.comp_bits[0])
+            if new_faces == old_node.faces && a.comp_grounded[0] == old_node.grounded &&
+                a.comp_span[0] == old_node.max_span {
+                s.nodes[old_idx].bits = a.comp_bits[0]
+                return false
+            }
+        }
+    }
+    // Topology changed: invalidate children of all old nodes in this brick, then free old nodes.
+    let mut old_cur = old_head
+    while old_cur != NO_NODE {
+        let oid = old_cur
+        let onode = s.nodes[int.widen(oid)]
+        old_cur = onode.next_in_brick
+        if !onode.alive {
+            continue
+        }
+        for d_u in 0u64 .. 6u64 {
+            let d: u8 = int.truncate(d_u)
+            if onode.faces[d_u] == 0 {
+                continue
+            }
+            let (nslot, nbi) = neighbor_brick_fast(s.chunk_neighbors, a.slot, bi, d)
+            if nslot == NO_NODE {
+                continue
+            }
+            let mut nb_id = s.brick_heads[brick_head_index(nslot, nbi)]
+            while nb_id != NO_NODE {
+                let nb_idx: u64 = int.widen(nb_id)
+                let nb = s.nodes[nb_idx]
+                if nb.alive && nb.parent_node == oid {
+                    s.nodes[nb_idx].parent_node = NO_NODE
+                    if nb.level != UNREACHABLE_LEVEL {
+                        bucket_push(mut s, int.widen(nb.level), nb_id)
+                    }
+                }
+                nb_id = nb.next_in_brick
+            }
+        }
+        free_node_within(mut s, oid)
+    }
+    let mut new_head = NO_NODE
+    for ci in 0u64 .. a.comp_count {
+        let cbits = a.comp_bits[ci]
+        let faces = brick_component_faces(cbits)
+        let grounded = a.comp_grounded[ci]
+        let eff_span = a.comp_span[ci]
+        let mut init_lvl: u16 = UNREACHABLE_LEVEL
+        let mut init_parent: u32 = NO_NODE
+        if grounded {
+            init_lvl = 0u16
+        } else {
+            for d_u in 0u64 .. 6u64 {
+                let d: u8 = int.truncate(d_u)
+                let f_my = faces[d_u]
+                if f_my == 0 {
+                    continue
+                }
+                let (nslot, nbi) = neighbor_brick_fast(s.chunk_neighbors, a.slot, bi, d)
+                if nslot == NO_NODE {
+                    continue
+                }
+                let opp_u: u64 = int.widen(opposite_face(d))
+                let mut nb_id = s.brick_heads[brick_head_index(nslot, nbi)]
+                while nb_id != NO_NODE {
+                    let nb = s.nodes[int.widen(nb_id)]
+                    if nb.alive && nb.level != UNREACHABLE_LEVEL && (f_my & nb.faces[opp_u]) != 0 {
+                        let cand = nb.level + 1u16
+                        if cand < init_lvl && cand <= eff_span && cand <= s.max_depth {
+                            init_lvl = cand
+                            init_parent = nb_id
+                        }
+                    }
+                    nb_id = nb.next_in_brick
+                }
+            }
+        }
+        let node = SupportNode(
+            chunk_slot: a.slot,
+            chunk_coord: a.coord,
+            brick_idx: bi,
+            comp_idx: int.truncate(ci),
+            alive: true,
+            grounded,
+            max_span: eff_span,
+            level: init_lvl,
+            parent_node: init_parent,
+            bits: cbits,
+            faces,
+            next_in_brick: new_head,
+        )
+        let nid = alloc_node_within(mut s, node)
+        if nid != NO_NODE {
+            new_head = nid
+            if init_lvl == UNREACHABLE_LEVEL {
+                mark_detached(mut s, nid)
+            }
+        }
+    }
+    s.brick_heads[h_idx] = new_head
+    true
+}
+
+fn read_solver_meta(mut s: CollapseInner, take _u: ()) -> (i32, u16) noalloc {
+    (s.ground_y, s.max_depth)
+}
+
+/// Notify the Even-Shiloach tree that brick `(bx, by, bz)` in chunk `coord` was modified by a carve.
+/// Includes the <50 ns intra-brick fast path. Runs with ZERO heap allocations under `bound bytes 0`.
+pub fn collapse_notify_brick_carved(
+    solver: CollapseSolver,
+    w: World,
+    coord: ChunkCoord,
+    bx: u64,
+    by: u64,
+    bz: u64,
+    mats: MaterialTable,
+) -> bool {
+    let Some(slot_u) = world_chunk_slot(w, coord) else {
+        return false
+    }
+    let (ground_y, max_depth) = cell.with(solver.state, (), read_solver_meta)
+    let c = w.chunks[slot_u]
+    let new_bits = chunk_brick_bits(c, bx, by, bz)
+    let mut comp_bits: Inline[u64, 32] =[0; 32]
+    let comp_count = extract_brick_components(new_bits, mut comp_bits)
+    let mut comp_grounded: Inline[bool, 32] =[false; 32]
+    let mut comp_span: Inline[u16, 32] =[0; 32]
+    for ci in 0u64 .. comp_count {
+        let (gr, sp) = component_span_and_grounded(
+            c,
+            coord,
+            bx,
+            by,
+            bz,
+            comp_bits[ci],
+            ground_y,
+            mats,
+            max_depth,
+        )
+        comp_grounded[ci] = gr
+        comp_span[ci] = sp
+    }
+    let args = NotifyArgs(
+        slot: int.truncate(slot_u),
+        coord,
+        bx,
+        by,
+        bz,
+        new_bits,
+        comp_count,
+        comp_bits,
+        comp_grounded,
+        comp_span,
+    )
+    cell.with(solver.state, take args, notify_brick_inner)
+}
+
+/// Notify all bricks overlapping a carved bounding box `[x0..x1) x [y0..y1) x [z0..z1)`.
+pub fn collapse_notify_box_carved(
+    solver: CollapseSolver,
+    w: World,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    mats: MaterialTable,
+) {
+    if x0 >= x1 || y0 >= y1 || z0 >= z1 {
+        return
+    }
+    let bx0 = x0 >> 2i32
+    let by0 = y0 >> 2i32
+    let bz0 = z0 >> 2i32
+    let bx1 = (x1 - 1) >> 2i32
+    let by1 = (y1 - 1) >> 2i32
+    let bz1 = (z1 - 1) >> 2i32
+    let mut gby = by0
+    while gby <= by1 {
+        let mut gbz = bz0
+        while gbz <= bz1 {
+            let mut gbx = bx0
+            while gbx <= bx1 {
+                let coord = ChunkCoord(x: gbx >> 3i32, y: gby >> 3i32, z: gbz >> 3i32)
+                let lbx: u64 = int.widen((int.truncate(gbx) : u32) & 7u32)
+                let lby: u64 = int.widen((int.truncate(gby) : u32) & 7u32)
+                let lbz: u64 = int.widen((int.truncate(gbz) : u32) & 7u32)
+                let _ = collapse_notify_brick_carved(solver, w, coord, lbx, lby, lbz, mats)
+                gbx += 1
+            }
+            gbz += 1
+        }
+        gby += 1
+    }
+}
+
+// Even-Shiloach resumable inner loop executed inside `bound steps` via `cell.with`.
+fn es_maintain_loop_cell(mut s: CollapseInner, take _u: ()) noalloc {
+    let max_d_u: u64 = int.widen(s.max_depth)
+    loop {
+        if s.phase == PHASE_NOTIFY {
+            let v = s.notify_node
+            let vnode = s.nodes[int.widen(v)]
+            while s.notify_dir < 6u8 {
+                let d = s.notify_dir
+                let d_u: u64 = int.widen(d)
+                if vnode.faces[d_u] != 0 {
+                    let (nslot, nbi) = neighbor_brick_fast(
+                        s.chunk_neighbors,
+                        vnode.chunk_slot,
+                        vnode.brick_idx,
+                        d,
+                    )
+                    if nslot != NO_NODE {
+                        let opp_u: u64 = int.widen(opposite_face(d))
+                        let mut nb_id = s.brick_heads[brick_head_index(nslot, nbi)]
+                        while nb_id != NO_NODE {
+                            let nb_idx: u64 = int.widen(nb_id)
+                            let nb = s.nodes[nb_idx]
+                            if nb.alive && nb.parent_node == v && (vnode.faces[d_u] &
+                                nb.faces[opp_u]) != 0 {
+                                s.nodes[nb_idx].parent_node = NO_NODE
+                                if nb.level != UNREACHABLE_LEVEL {
+                                    bucket_push(mut s, int.widen(nb.level), nb_id)
+                                }
+                            }
+                            nb_id = nb.next_in_brick
+                        }
+                    }
+                }
+                s.notify_dir += 1
+            }
+            s.phase = PHASE_SCAN
+        }
+        while s.cur_level <= max_d_u && s.bucket_len[s.cur_level] == 0 {
+            s.cur_level += 1
+        }
+        if s.cur_level > max_d_u {
+            return
+        }
+        // Peek node `v` (do not pop until decision is ready so OutOfTime is restart-safe).
+        let v = bucket_peek(s, s.cur_level)
+        if v == NO_NODE {
+            continue
+        }
+        let vidx: u64 = int.widen(v)
+        let vnode = s.nodes[vidx]
+        if !vnode.alive || vnode.level == UNREACHABLE_LEVEL {
+            let _ = bucket_pop(mut s, s.cur_level)
+            continue
+        }
+        if vnode.grounded {
+            s.nodes[vidx].level = 0
+            s.nodes[vidx].parent_node = NO_NODE
+            let _ = bucket_pop(mut s, s.cur_level)
+            continue
+        }
+        if vnode.parent_node != NO_NODE {
+            let p = s.nodes[int.widen(vnode.parent_node)]
+            if p.alive && p.level < vnode.level {
+                let _ = bucket_pop(mut s, s.cur_level)
+                continue
+            }
+        }
+        // Scan connected neighbors across the 6 adjacent bricks for a witness with level < v.level.
+        let mut witness_id = NO_NODE
+        let mut witness_lvl: u16 = vnode.level
+        let mut min_nb_lvl: u16 = UNREACHABLE_LEVEL
+        for d_u in 0u64 .. 6u64 {
+            let d: u8 = int.truncate(d_u)
+            let f_v = vnode.faces[d_u]
+            if f_v == 0 {
+                continue
+            }
+            let (nslot, nbi) = neighbor_brick_fast(
+                s.chunk_neighbors,
+                vnode.chunk_slot,
+                vnode.brick_idx,
+                d,
+            )
+            if nslot == NO_NODE {
+                continue
+            }
+            let opp_u: u64 = int.widen(opposite_face(d))
+            let mut nb_id = s.brick_heads[brick_head_index(nslot, nbi)]
+            while nb_id != NO_NODE {
+                let nb = s.nodes[int.widen(nb_id)]
+                if nb.alive && nb.level != UNREACHABLE_LEVEL && (f_v & nb.faces[opp_u]) != 0 {
+                    if nb.level < min_nb_lvl {
+                        min_nb_lvl = nb.level
+                    }
+                    if nb.level < witness_lvl {
+                        witness_lvl = nb.level
+                        witness_id = nb_id
+                    }
+                }
+                nb_id = nb.next_in_brick
+            }
+        }
+        if witness_id != NO_NODE {
+            s.nodes[vidx].parent_node = witness_id
+            s.nodes[vidx].level = witness_lvl + 1u16
+            let _ = bucket_pop(mut s, s.cur_level)
+        } else {
+            let _ = bucket_pop(mut s, s.cur_level)
+            let cap_lvl = if vnode.max_span < s.max_depth {
+                vnode.max_span
+            } else {
+                s.max_depth
+            }
+            let next_lvl: u16 = if min_nb_lvl != UNREACHABLE_LEVEL && min_nb_lvl + 1u16 <= cap_lvl {
+                if min_nb_lvl + 1u16 > vnode.level {
+                    min_nb_lvl + 1u16
+                } else {
+                    vnode.level + 1u16
+                }
+            } else {
+                UNREACHABLE_LEVEL
+            }
+            s.nodes[vidx].parent_node = NO_NODE
+            if next_lvl != UNREACHABLE_LEVEL && next_lvl <= cap_lvl {
+                s.nodes[vidx].level = next_lvl
+                bucket_push(mut s, int.widen(next_lvl), v)
+            } else {
+                s.nodes[vidx].level = UNREACHABLE_LEVEL
+                mark_detached(mut s, v)
+            }
+            s.notify_node = v
+            s.notify_dir = 0
+            s.phase = PHASE_NOTIFY
+        }
+    }
+}
+
+fn clear_component_voxels(mut c: Chunk, brick_idx: u16, comp_bits: u64) -> u32 noalloc {
+    if c.homogeneous_mat != HOMO_MIXED {
+        return 0
+    }
+    let bi: u64 = int.widen(brick_idx)
+    let bx = bi & 7
+    let by = (bi >> 3) & 7
+    let bz = (bi >> 6) & 7
+    let x0 = bx << 2
+    let y0 = by << 2
+    let z0 = bz << 2
+    let mut cleared: u32 = 0
+    let mut touched_boundary = false
+    let mut m = comp_bits
+    while m != 0 {
+        let bit: u64 = int.widen(int.trailing_zeros(m))
+        m = m & (m - 1)
+        let dz = bit & 3
+        let dx = (bit >> 2) & 3
+        let dy = bit >> 4
+        let lx = x0 + dx
+        let ly = y0 + dy
+        let lz = z0 + dz
+        let col = col_index(lx, ly)
+        let zbit: u32 = 1u32 << (int.truncate(lz) : u32)
+        if (c.occ_l0[col] & zbit) != 0 {
+            c.occ_l0[col] = c.occ_l0[col] & ~zbit
+            c.materials[mat_index(lx, ly, lz)] = MAT_AIR
+            cleared += 1
+            if lx == 0 || lx == 31 || ly == 0 || ly == 31 || lz == 0 || lz == 31 {
+                touched_boundary = true
+            }
+        }
+    }
+    if cleared > 0 {
+        update_brick_mips(mut c, bx, by, bz)
+        if touched_boundary {
+            recompute_solid_sides(mut c)
+        }
+        c.rev = int.wrapping_add(c.rev, 1)
+    }
+    cleared
+}
+
+fn unlink_brick_node(mut s: CollapseInner, node_id: u32) noalloc {
+    let n = s.nodes[int.widen(node_id)]
+    let h_idx = brick_head_index(n.chunk_slot, n.brick_idx)
+    let mut cur = s.brick_heads[h_idx]
+    if cur == node_id {
+        s.brick_heads[h_idx] = n.next_in_brick
+        return
+    }
+    while cur != NO_NODE {
+        let cidx: u64 = int.widen(cur)
+        let next = s.nodes[cidx].next_in_brick
+        if next == node_id {
+            s.nodes[cidx].next_in_brick = n.next_in_brick
+            return
+        }
+        cur = next
+    }
+}
+
+fn node_sort_key(n: SupportNode) -> u64 noalloc {
+    let bi_u: u64 = int.widen(n.brick_idx)
+    let ci_u: u64 = int.widen(n.comp_idx)
+    (chunk_morton(n.chunk_coord) << 14u64) | (bi_u << 5u64) | ci_u
+}
+
+fn sort_detached_insertion(mut ids: List[u32], mut keys: List[u64]) noalloc {
+    let n = list.len(ids)
+    if n <= 1 {
+        return
+    }
+    for i in 1u64 .. n {
+        let k = keys[i]
+        let id = ids[i]
+        let mut j = i
+        while j > 0 && k < keys[j - 1] {
+            keys[j] = keys[j - 1]
+            ids[j] = ids[j - 1]
+            j -= 1
+        }
+        keys[j] = k
+        ids[j] = id
+    }
+}
+
+type DetachedEntry: key + send + cross {
+    chunk_slot: u32,
+    chunk_coord: ChunkCoord,
+    brick_idx: u16,
+    bits: u64,
+    sort_key: u64,
+    seq: u16,
+}
+
+fn prepare_detached_count(mut s: CollapseInner, take _u: ()) -> u64 {
+    list.clear(mut s.sort_keys)
+    let mut write_pos: u64 = 0
+    for i in 0u64 .. list.len(s.detached) {
+        let nid = s.detached[i]
+        let nidx: u64 = int.widen(nid)
+        s.in_detached[nidx] = 0
+        let n = s.nodes[nidx]
+        if n.alive && n.level == UNREACHABLE_LEVEL {
+            s.detached[write_pos] = nid
+            let _ = list.push_within(mut s.sort_keys, node_sort_key(n))
+            write_pos += 1
+        }
+    }
+    list.truncate(mut s.detached, write_pos)
+    if write_pos > 1 {
+        sort_detached_insertion(mut s.detached, mut s.sort_keys)
+    }
+    write_pos
+}
+
+fn pop_detached_entry(mut s: CollapseInner, take idx: u64) -> DetachedEntry noalloc {
+    let nid = s.detached[idx]
+    let n = s.nodes[int.widen(nid)]
+    let sk = s.sort_keys[idx]
+    let seq = s.next_seq
+    s.next_seq = int.wrapping_add(s.next_seq, 1)
+    unlink_brick_node(mut s, nid)
+    free_node_within(mut s, nid)
+    DetachedEntry(
+        chunk_slot: n.chunk_slot,
+        chunk_coord: n.chunk_coord,
+        brick_idx: n.brick_idx,
+        bits: n.bits,
+        sort_key: sk,
+        seq,
+    )
+}
+
+fn clear_detached_list(mut s: CollapseInner, take _u: ()) {
+    list.clear(mut s.detached)
+}
+
+/// Run one deterministic Even-Shiloach maintenance tick bounded by `step_budget` Hirsel steps.
+/// When converged, clears all truly unsupported `(brick, component)` voxels from `World`
+/// and emits deterministic 12-byte `VoxelCarveCmd` and `DebrisSpawnCmd` (grouped by up to
+/// `max_cluster_bricks` components per debris cluster) into caller-preallocated buffers.
+/// Runs with ZERO heap allocations under `bound bytes 0`!
+pub fn collapse_step(
+    solver: CollapseSolver,
+    mut w: World,
+    step_budget: u64,
+    max_cluster_bricks: u32,
+    mut out_carves: List[VoxelCarveCmd],
+    mut out_debris: List[DebrisSpawnCmd],
+) -> CollapseTickResult {
+    let run_res = bound steps step_budget {
+        cell.with(solver.state, (), es_maintain_loop_cell)
+    }
+    let suspended = match run_res {
+        Ok(()) => false,
+        Error(_) => true,
+    }
+    if suspended {
+        return CollapseTickResult(
+            converged: false,
+            suspended_out_of_time: true,
+            detached_components: 0,
+            cleared_voxels: 0,
+            debris_clusters: 0,
+        )
+    }
+    let write_pos = cell.with(solver.state, (), prepare_detached_count)
+    if write_pos == 0 {
+        return CollapseTickResult(
+            converged: true,
+            suspended_out_of_time: false,
+            detached_components: 0,
+            cleared_voxels: 0,
+            debris_clusters: 0,
+        )
+    }
+    let cluster_limit: u32 = if max_cluster_bricks == 0u32 {
+        1u32
+    } else {
+        max_cluster_bricks
+    }
+    let mut cleared_voxels: u32 = 0
+    let mut debris_clusters: u32 = 0
+    let mut cluster_count: u32 = 0
+    let mut cluster_hash: u32 = 0x811C9DC5u32
+    let mut cluster_ax: i16 = 0
+    let mut cluster_ay: i16 = 0
+    let mut cluster_az: i16 = 0
+    for i in 0u64 .. write_pos {
+        let entry = cell.with(solver.state, i, pop_detached_entry)
+        let cslot: u64 = int.widen(entry.chunk_slot)
+        if w.chunks[cslot].homogeneous_mat == HOMO_MIXED {
+            cleared_voxels += clear_component_voxels(mut w.chunks[cslot], entry.brick_idx,
+                entry.bits)
+        }
+        let cmd = make_brick_clear_cmd(
+            int.truncate(entry.chunk_coord.x),
+            int.truncate(entry.chunk_coord.y),
+            int.truncate(entry.chunk_coord.z),
+            entry.brick_idx,
+            entry.seq,
+        )
+        let _ = list.push_within(mut out_carves, cmd)
+        let bi: u64 = int.widen(entry.brick_idx)
+        let wx: i32 = (entry.chunk_coord.x << 5i32) + (int.narrow((bi & 7) << 2) : i32) + 2
+        let wy: i32 = (entry.chunk_coord.y << 5i32) + (int.narrow(((bi >> 3) & 7) << 2) : i32) + 2
+        let wz: i32 = (entry.chunk_coord.z << 5i32) + (int.narrow(((bi >> 6) & 7) << 2) : i32) + 2
+        if cluster_count == 0 {
+            cluster_ax = int.truncate(wx)
+            cluster_ay = int.truncate(wy)
+            cluster_az = int.truncate(wz)
+            cluster_hash = 0x811C9DC5u32
+        }
+        let h_mix: u32 = int.truncate(entry.sort_key)
+        cluster_hash = int.wrapping_mul(cluster_hash ^ h_mix, 0x01000193u32)
+        cluster_count += 1
+        if cluster_count == cluster_limit || i + 1 == write_pos {
+            let vel_packed: u16 = int.truncate(cluster_count & 0x3Fu32)
+            let dcmd = DebrisSpawnCmd(
+                cluster_id: cluster_hash,
+                x: cluster_ax,
+                y: cluster_ay,
+                z: cluster_az,
+                vel_packed,
+            )
+            let _ = list.push_within(mut out_debris, dcmd)
+            debris_clusters += 1
+            cluster_count = 0
+        }
+    }
+    cell.with(solver.state, (), clear_detached_list)
+    CollapseTickResult(
+        converged: true,
+        suspended_out_of_time: false,
+        detached_components: int.truncate(write_pos),
+        cleared_voxels,
+        debris_clusters,
+    )
+}

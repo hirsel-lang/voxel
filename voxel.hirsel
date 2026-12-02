@@ -1,0 +1,168 @@
+// Top-level package helpers: deterministic SHA-256 state hashing and `hirsel.ai/math3d` adapters.
+/// Convert a `math3d.Ray` and max distance into a deterministic fixed-point `RayFp`.
+pub fn ray_fp_from_math3d(r: math3d.Ray, max_dist: f32) -> RayFp noalloc {
+    ray_fp_from_f32(r.origin.x, r.origin.y, r.origin.z, r.dir.x, r.dir.y, r.dir.z, max_dist)
+}
+
+/// Ballistic DDA raycast accepting `math3d.Ray`.
+pub fn raycast_ballistic(w: World, r: math3d.Ray, max_dist: f32) -> RayHit {
+    dda_raycast_ballistic(w, ray_fp_from_math3d(r, max_dist))
+}
+
+/// A1 visibility DDA raycast accepting `math3d.Ray` (skips clear OR, stops early only on AND).
+pub fn raycast_visibility(w: World, r: math3d.Ray, max_dist: f32) -> RayHit {
+    dda_raycast_visibility(w, ray_fp_from_math3d(r, max_dist))
+}
+
+/// A1 line-of-sight predicate between two `math3d.Vec3` points.
+pub fn line_of_sight(w: World, a: math3d.Vec3, b: math3d.Vec3) -> bool {
+    let dir = math3d.vec3.sub(b, a)
+    dda_line_of_sight(w, ray_fp_from_f32(a.x, a.y, a.z, dir.x, dir.y, dir.z, 1.0f32))
+}
+
+/// A8 reverb probe accepting a `math3d.Vec3` listener position.
+pub fn probe_reverb_vec3(w: World, listener: math3d.Vec3, max_dist: f32, ray_count: u32) ->
+    ReverbProbeResult {
+    probe_reverb(w, listener.x, listener.y, listener.z, max_dist, ray_count)
+}
+
+/// A8 per-source material-weighted occlusion probe accepting `math3d.Vec3` endpoints.
+pub fn probe_occlusion_vec3(
+    w: World,
+    source: math3d.Vec3,
+    listener: math3d.Vec3,
+    mats: MaterialTable,
+) -> OcclusionProbeResult {
+    probe_occlusion(w, source.x, source.y, source.z, listener.x, listener.y, listener.z, mats)
+}
+
+/// Return a chunk's world-space AABB as a `math3d.Aabb`.
+pub fn chunk_aabb(coord: ChunkCoord) -> math3d.Aabb noalloc {
+    let ox: f32 = float.from_int(coord.x << 5i32)
+    let oy: f32 = float.from_int(coord.y << 5i32)
+    let oz: f32 = float.from_int(coord.z << 5i32)
+    math3d.Aabb(
+        min: math3d.vec3.new(ox, oy, oz),
+        max: math3d.vec3.new(ox + 32.0f32, oy + 32.0f32, oz + 32.0f32),
+    )
+}
+
+/// Return the tight world-space AABB for face bucket `dir` of `MeshOutput` as a `math3d.Aabb`.
+pub fn mesh_face_aabb(coord: ChunkCoord, out: MeshOutput, dir: u8) -> math3d.Aabb noalloc {
+    let ox: f32 = float.from_int(coord.x << 5i32)
+    let oy: f32 = float.from_int(coord.y << 5i32)
+    let oz: f32 = float.from_int(coord.z << 5i32)
+    let dir_u: u64 = int.widen(dir)
+    let base = dir_u * 3
+    let min_x: f32 = float.from_int(out.face_aabb_min[base])
+    let min_y: f32 = float.from_int(out.face_aabb_min[base + 1])
+    let min_z: f32 = float.from_int(out.face_aabb_min[base + 2])
+    let max_x: f32 = float.from_int(out.face_aabb_max[base])
+    let max_y: f32 = float.from_int(out.face_aabb_max[base + 1])
+    let max_z: f32 = float.from_int(out.face_aabb_max[base + 2])
+    math3d.Aabb(
+        min: math3d.vec3.new(ox + min_x, oy + min_y, oz + min_z),
+        max: math3d.vec3.new(ox + max_x, oy + max_y, oz + max_z),
+    )
+}
+
+fn hash_u16_le(mut h: std.sha256.Sha256, v: u16) noalloc {
+    std.sha256.add_byte(mut h, int.truncate(v & 0xFFu16))
+    std.sha256.add_byte(mut h, int.truncate((v >> 8u16) & 0xFFu16))
+}
+
+fn hash_u32_le(mut h: std.sha256.Sha256, v: u32) noalloc {
+    std.sha256.add_byte(mut h, int.truncate(v & 0xFFu32))
+    std.sha256.add_byte(mut h, int.truncate((v >> 8u32) & 0xFFu32))
+    std.sha256.add_byte(mut h, int.truncate((v >> 16u32) & 0xFFu32))
+    std.sha256.add_byte(mut h, int.truncate((v >> 24u32) & 0xFFu32))
+}
+
+fn hash_u64_le(mut h: std.sha256.Sha256, v: u64) noalloc {
+    hash_u32_le(mut h, int.truncate(v & 0xFFFFFFFFu64))
+    hash_u32_le(mut h, int.truncate(v >> 32u64))
+}
+
+fn hash_i16_le(mut h: std.sha256.Sha256, v: i16) noalloc {
+    hash_u16_le(mut h, int.truncate(v))
+}
+
+fn hash_i32_le(mut h: std.sha256.Sha256, v: i32) noalloc {
+    hash_u32_le(mut h, int.truncate(v))
+}
+
+/// Feed a chunk's complete occupancy, OR/AND pyramids, air_vis, solid_sides, and materials into a SHA-256 state.
+pub fn hash_chunk_into(mut h: std.sha256.Sha256, c: Chunk) noalloc {
+    std.sha256.add_byte(mut h, c.homogeneous_mat)
+    std.sha256.add_byte(mut h, c.occ_l2)
+    std.sha256.add_byte(mut h, c.and_l2)
+    std.sha256.add_byte(mut h, c.solid_sides)
+    hash_u16_le(mut h, c.air_vis)
+    for i in 0u64 .. 8u64 {
+        hash_u64_le(mut h, c.occ_l1[i])
+        hash_u64_le(mut h, c.and_l1[i])
+    }
+    if c.homogeneous_mat == HOMO_MIXED {
+        for col in 0u64 .. list.len(c.occ_l0) {
+            hash_u32_le(mut h, c.occ_l0[col])
+        }
+        std.sha256.add(mut h, c.materials, 0, list.len(c.materials))
+    }
+}
+
+/// Compute the SHA-256 digest of a single chunk.
+pub fn chunk_sha256(c: Chunk) -> Inline[u8, 32] noalloc {
+    let mut h = std.sha256.start()
+    hash_chunk_into(mut h, c)
+    std.sha256.finish(h)
+}
+
+/// Feed MeshOutput quads and face buckets into a SHA-256 state.
+pub fn hash_mesh_into(mut h: std.sha256.Sha256, out: MeshOutput) noalloc {
+    hash_u32_le(mut h, out.quad_count)
+    for d in 0u64 .. 6u64 {
+        hash_u32_le(mut h, out.face_begin[d])
+        hash_u32_le(mut h, out.face_count[d])
+    }
+    for i in 0u64 .. 18u64 {
+        std.sha256.add_byte(mut h, out.face_aabb_min[i])
+        std.sha256.add_byte(mut h, out.face_aabb_max[i])
+    }
+    std.sha256.add(mut h, out.quad8_bytes, 0, list.len(out.quad8_bytes))
+    std.sha256.add(mut h, out.quad4_bytes, 0, list.len(out.quad4_bytes))
+}
+
+/// Feed a RayHit into a SHA-256 state.
+pub fn hash_ray_hit_into(mut h: std.sha256.Sha256, r: RayHit) noalloc {
+    std.sha256.add_byte(mut h, if r.hit {
+        1u8
+    } else {
+        0u8
+    })
+    hash_i32_le(mut h, r.vx)
+    hash_i32_le(mut h, r.vy)
+    hash_i32_le(mut h, r.vz)
+    std.sha256.add_byte(mut h, r.face)
+    std.sha256.add_byte(mut h, r.mat)
+    hash_u64_le(mut h, r.t_fp)
+}
+
+/// Feed a VoxelCarveCmd into a SHA-256 state.
+pub fn hash_carve_cmd_into(mut h: std.sha256.Sha256, cmd: VoxelCarveCmd) noalloc {
+    std.sha256.add_byte(mut h, cmd.op)
+    std.sha256.add_byte(mut h, cmd.param)
+    hash_u16_le(mut h, cmd.flags)
+    hash_i16_le(mut h, cmd.x)
+    hash_i16_le(mut h, cmd.y)
+    hash_i16_le(mut h, cmd.z)
+    hash_u16_le(mut h, cmd.seq)
+}
+
+/// Feed a DebrisSpawnCmd into a SHA-256 state.
+pub fn hash_debris_cmd_into(mut h: std.sha256.Sha256, cmd: DebrisSpawnCmd) noalloc {
+    hash_u32_le(mut h, cmd.cluster_id)
+    hash_i16_le(mut h, cmd.x)
+    hash_i16_le(mut h, cmd.y)
+    hash_i16_le(mut h, cmd.z)
+    hash_u16_le(mut h, cmd.vel_packed)
+}

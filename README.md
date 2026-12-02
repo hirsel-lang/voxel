@@ -1,0 +1,32 @@
+# hirsel.ai/voxel
+
+Deterministic, zero-allocation destructible `32³` voxel engine in pure Hirsel.
+
+## Modules
+
+- `storage.hirsel`: `32³` chunks with homogeneous elision, `L0` occupancy bitset (`1024 × u32`), `L1/L2` OR pyramid, A1 `L1/L2` AND pyramid, materials, lazy 2-bit damage, and deterministic `World`.
+- `carve.hirsel`: Fixed 12-byte `VoxelCarveCmd` and `DebrisSpawnCmd` wire commands; pure-integer sphere, box, brick-clear, and voxel-set edits.
+- `mesh.hirsel`: Zero-allocation `Simd[u64, 4]` binary greedy mesher with baked 4×2-bit AO, emitting packed `Quad8` (8 B) and `Quad4` (4 B) into `Bytes`.
+- `queue.hirsel`: Per-chunk monotonic revision tracking, urgent/normal dual remesh queues, in-flight deduplication with redirty, and selective boundary neighbor propagation.
+- `dda.hirsel`: Hierarchical Amanatides–Woo DDA with octant mirroring, bit-count skips, exact 128-bit rational tie-breaking, OR-pyramid skipping, and A1 AND-pyramid early-out.
+- `air.hirsel`: A3 15-bit face-pair air connectivity via Kogge–Stone Z-column word-parallel flood, plus Tom Crawley's chunk visibility traversal BFS.
+- `collapse.hirsel`: A2 bounded-depth Even–Shiloach brick support tree on `(brick, component)` pairs with 16-bit face-pattern intersection, deterministic `bound steps` suspension, and 12-byte collapse command emission.
+- `audio.hirsel`: A8 reverb probes (12–16 rays: mean hit distance and sky-escape fraction) and per-source material-weighted occlusion thickness reading only `L0` or the `AND` pyramid.
+- `wire.hirsel`: 12-byte header + XOR-delta RLE + Raw Flate (level 1) chunk replication with fused zero-allocation RLE decode.
+- `voxel.hirsel`: Top-level package helpers and deterministic SHA-256 state hashing.
+
+## Verification Laws
+
+Run `hirsel test . --locked` to verify:
+
+- **V1**: Cross-ISA bitwise determinism (pinned SHA-256 across Cranelift, LLVM, x86_64 Linux, and aarch64 Darwin).
+- **V2**: Mesh rasterization vs brute-force exposed faces + AO; hierarchical DDA vs brute-force L0 walk.
+- **A1**: Visibility and audio queries never false-occlude on partially solid OR bricks.
+- **A2**: Collapse matches brute-force ground BFS (including split bricks and disjoint touching faces) under `bound steps`.
+- **A3**: 15-bit face-pair air connectivity matches brute-force per-pair flood, and visibility BFS respects sealed walls.
+- **V3**: Mesh, carve, DDA, collapse step, air flood, audio probes, and RLE decode admit zero bytes under `bound bytes 0`.
+- **V6**: RLE + Raw Flate + XOR-delta wire round-trip reproduces bit-identical chunks.
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).

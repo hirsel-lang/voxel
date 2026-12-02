@@ -1,0 +1,357 @@
+// A8 Audio probes:
+// 1. Reverb probe (12-16 rays from listener: mean hit distance and sky-escape fraction).
+// 2. Per-source occlusion thickness weighted by material.
+// Both read ONLY L0 or the A1 AND pyramid, NEVER stopping or charging on the OR pyramid.
+/// Output of an A8 reverb probe around a listener position.
+pub type ReverbProbeResult: send + cross {
+    ray_count: u32,
+    hits: u32,
+    sky_escapes: u32,
+    // Mean hit distance in fixed-point 16.16 (0 if hits == 0).
+    mean_hit_dist_fp: u64,
+    // Sky-escape fraction in basis points (0..=10000).
+    sky_escape_bps: u32,
+    // Convenience f32 projections (exact cross-ISA IEEE 754 per SEM-2).
+    mean_hit_dist: f32,
+    sky_escape_frac: f32,
+}
+
+/// Output of an A8 per-source material-weighted occlusion ray.
+pub type OcclusionProbeResult: send + cross {
+    // Exact number of solid L0 voxels crossed along the segment.
+    solid_voxels: u32,
+    // Sum of material acoustic weights (fixed-point 8.8, 256 = 1.0) over solid voxels crossed.
+    weighted_thickness_fp: u64,
+    // f32 projection of weighted_thickness_fp / 256.0.
+    weighted_thickness: f32,
+    // True iff at least one solid voxel was crossed.
+    occluded: bool,
+}
+
+// 16 deterministic nearly-uniform Fibonacci-sphere unit directions in FP16 (|d| ~= 65536).
+// Upper hemisphere and horizontal/downward directions balanced for indoor/outdoor room detection.
+const REVERB_DIRS_X: Inline[i64, 16] =[
+    0,
+    29055,
+    -26415,
+    11430,
+    14685,
+    -43236,
+    56035,
+    -49730,
+    25525,
+    9229,
+    -43700,
+    62357,
+    -56213,
+    30764,
+    1190,
+    -25086,
+]
+
+const REVERB_DIRS_Y: Inline[i64, 16] =[
+    61440,
+    53248,
+    45056,
+    36864,
+    28672,
+    20480,
+    12288,
+    4096,
+    -4096,
+    -12288,
+    -20480,
+    -28672,
+    -36864,
+    -45056,
+    -53248,
+    -61440,
+]
+
+const REVERB_DIRS_Z: Inline[i64, 16] =[
+    22813,
+    25148,
+    -39589,
+    52979,
+    -56969,
+    44767,
+    -31703,
+    42516,
+    -60213,
+    63707,
+    -44314,
+    2328,
+    36221,
+    -35913,
+    38162,
+    -4989,
+]
+
+/// Cast `ray_count` (clamped to 12..=16) reverb probe rays from fixed-point listener origin
+/// `(ox_fp, oy_fp, oz_fp)` up to `max_dist_fp`. Uses `dda_raycast_visibility` (L0 + A1 AND only).
+pub fn probe_reverb_fp(
+    w: World,
+    ox_fp: i64,
+    oy_fp: i64,
+    oz_fp: i64,
+    max_dist_fp: u64,
+    ray_count: u32,
+) -> ReverbProbeResult {
+    let n: u64 = if ray_count < 12u32 {
+        12
+    } else if ray_count > 16u32 {
+        16
+    } else {
+        int.widen(ray_count)
+    }
+    let mut hits: u32 = 0
+    let mut sky_escapes: u32 = 0
+    let mut sum_hit_dist_fp: u64 = 0
+    for i in 0u64 .. n {
+        let ray = RayFp(
+            ox: ox_fp,
+            oy: oy_fp,
+            oz: oz_fp,
+            dx: REVERB_DIRS_X[i],
+            dy: REVERB_DIRS_Y[i],
+            dz: REVERB_DIRS_Z[i],
+            max_t_fp: max_dist_fp,
+        )
+        let res = dda_raycast_visibility(w, ray)
+        if res.hit {
+            hits += 1
+            sum_hit_dist_fp = int.wrapping_add(sum_hit_dist_fp, res.t_fp)
+        } else {
+            sky_escapes += 1
+        }
+    }
+    let n32: u32 = int.truncate(n)
+    let mean_hit_dist_fp: u64 = if hits > 0u32 {
+        sum_hit_dist_fp / int.widen(hits)
+    } else {
+        max_dist_fp
+    }
+    let sky_u: u64 = int.widen(sky_escapes)
+    let sky_escape_bps: u32 = int.truncate(sky_u * 10000u64 / n)
+    let mean_f64: f64 = float.from_int(mean_hit_dist_fp)
+    let mean_hit_dist: f32 = float.narrow(mean_f64 / 65536.0f64)
+    let sky_f64: f64 = float.from_int(sky_escapes)
+    let n_f64: f64 = float.from_int(n32)
+    let sky_escape_frac: f32 = float.narrow(sky_f64 / n_f64)
+    ReverbProbeResult(
+        ray_count: n32,
+        hits,
+        sky_escapes,
+        mean_hit_dist_fp,
+        sky_escape_bps,
+        mean_hit_dist,
+        sky_escape_frac,
+    )
+}
+
+/// Convenience f32 wrapper for A8 reverb probe.
+pub fn probe_reverb(
+    w: World,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    max_dist: f32,
+    ray_count: u32,
+) -> ReverbProbeResult {
+    let base = ray_fp_from_f32(ox, oy, oz, 1.0f32, 0.0f32, 0.0f32, max_dist)
+    probe_reverb_fp(w, base.ox, base.oy, base.oz, base.max_t_fp, ray_count)
+}
+
+/// Cast an A8 per-source occlusion probe from `(sx_fp, sy_fp, sz_fp)` to `(lx_fp, ly_fp, lz_fp)`.
+/// Sums exact solid thickness weighted by `mats.acoustic_weight_fp[mat]`.
+/// Skips empty space on clear OR bit, uses AND bit ONLY for homogeneous solid chunks,
+/// and reads exact L0 occupancy + material on every partially solid brick (never charges OR bits!).
+pub fn probe_occlusion_fp(
+    w: World,
+    sx_fp: i64,
+    sy_fp: i64,
+    sz_fp: i64,
+    lx_fp: i64,
+    ly_fp: i64,
+    lz_fp: i64,
+    mats: MaterialTable,
+) -> OcclusionProbeResult {
+    let raw_dx = lx_fp - sx_fp
+    let raw_dy = ly_fp - sy_fp
+    let raw_dz = lz_fp - sz_fp
+    let mx: i64 = if raw_dx < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let my: i64 = if raw_dy < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let mz: i64 = if raw_dz < 0 {
+        -1i64
+    } else {
+        0i64
+    }
+    let ox: i64 = if mx != 0 {
+        -sx_fp
+    } else {
+        sx_fp
+    }
+    let oy: i64 = if my != 0 {
+        -sy_fp
+    } else {
+        sy_fp
+    }
+    let oz: i64 = if mz != 0 {
+        -sz_fp
+    } else {
+        sz_fp
+    }
+    let dx: u64 = if mx != 0 {
+        int.narrow(-raw_dx)
+    } else {
+        int.narrow(raw_dx)
+    }
+    let dy: u64 = if my != 0 {
+        int.narrow(-raw_dy)
+    } else {
+        int.narrow(raw_dy)
+    }
+    let dz: u64 = if mz != 0 {
+        int.narrow(-raw_dz)
+    } else {
+        int.narrow(raw_dz)
+    }
+    // Parameter t runs from 0 to 1 (max_t_fp = FP_ONE = 65536).
+    let max_t_fp: u64 = 65536u64
+    let mut vx_m: i64 = floor_div_fp(ox)
+    let mut vy_m: i64 = floor_div_fp(oy)
+    let mut vz_m: i64 = floor_div_fp(oz)
+    let mut solid_voxels: u32 = 0
+    let mut weighted_thickness_fp: u64 = 0
+    let mut cached_coord = ChunkCoord(x: 0x7FFFFFFF, y: 0x7FFFFFFF, z: 0x7FFFFFFF)
+    let mut cached_slot: u64 = NO_NEIGHBOR
+    loop {
+        let wx: i32 = int.truncate(vx_m ^ mx)
+        let wy: i32 = int.truncate(vy_m ^ my)
+        let wz: i32 = int.truncate(vz_m ^ mz)
+        let ccoord = voxel_to_chunk(wx, wy, wz)
+        if ccoord != cached_coord {
+            cached_coord = ccoord
+            cached_slot = match world_chunk_slot(w, ccoord) {
+                Some(s) => s,
+                None => NO_NEIGHBOR,
+            }
+        }
+        let mut skip_size: i64 = 1
+        if cached_slot == NO_NEIGHBOR {
+            skip_size = 32
+        } else {
+            let chunk = w.chunks[cached_slot]
+            if chunk.homogeneous_mat == HOMO_AIR || chunk.occ_l2 == 0 {
+                skip_size = 32
+            } else if chunk.homogeneous_mat != HOMO_MIXED {
+                // Homogeneous solid chunk (AND = all ones): charge this solid voxel.
+                let mat_u: u64 = int.widen(chunk.homogeneous_mat)
+                solid_voxels += 1
+                weighted_thickness_fp += int.widen(mats.acoustic_weight_fp[mat_u])
+            } else {
+                let lx = local_mod32(wx)
+                let ly = local_mod32(wy)
+                let lz = local_mod32(wz)
+                if !chunk_l2_or(chunk, lx >> 4, ly >> 4, lz >> 4) {
+                    skip_size = 16
+                } else if !chunk_l1_or(chunk, lx >> 2, ly >> 2, lz >> 2) {
+                    skip_size = 4
+                } else {
+                    // Read exact L0 (or AND brick guaranteed solid) + exact voxel material!
+                    if chunk_l1_and(chunk, lx >> 2, ly >> 2, lz >> 2) || chunk_is_solid(chunk, lx,
+                        ly, lz) {
+                        let mat_u: u64 = int.widen(chunk_material(chunk, lx, ly, lz))
+                        solid_voxels += 1
+                        weighted_thickness_fp += int.widen(mats.acoustic_weight_fp[mat_u])
+                    }
+                }
+            }
+        }
+        if dx == 0 && dy == 0 && dz == 0 {
+            break
+        }
+        let align_mask = ~(skip_size - 1i64)
+        let cx = vx_m & align_mask
+        let cy = vy_m & align_mask
+        let cz = vz_m & align_mask
+        let nx_plane = cx + skip_size
+        let ny_plane = cy + skip_size
+        let nz_plane = cz + skip_size
+        let num_x = if dx == 0 {
+            0u64
+        } else {
+            plane_num(nx_plane, ox)
+        }
+        let num_y = if dy == 0 {
+            0u64
+        } else {
+            plane_num(ny_plane, oy)
+        }
+        let num_z = if dz == 0 {
+            0u64
+        } else {
+            plane_num(nz_plane, oz)
+        }
+        if dx != 0 && rat_le(num_x, dx, num_y, dy) && rat_le(num_x, dx, num_z, dz) {
+            if rat_gt_max(num_x, dx, max_t_fp) {
+                break
+            }
+            if skip_size > 1 {
+                vy_m = project_axis_coord(vy_m, cy + skip_size - 1, oy, dy, num_x, dx, false)
+                vz_m = project_axis_coord(vz_m, cz + skip_size - 1, oz, dz, num_x, dx, false)
+            }
+            vx_m = nx_plane
+        } else if dy != 0 && rat_le(num_y, dy, num_z, dz) {
+            if rat_gt_max(num_y, dy, max_t_fp) {
+                break
+            }
+            if skip_size > 1 {
+                vx_m = project_axis_coord(vx_m, cx + skip_size - 1, ox, dx, num_y, dy, true)
+                vz_m = project_axis_coord(vz_m, cz + skip_size - 1, oz, dz, num_y, dy, false)
+            }
+            vy_m = ny_plane
+        } else {
+            if rat_gt_max(num_z, dz, max_t_fp) {
+                break
+            }
+            if skip_size > 1 {
+                vx_m = project_axis_coord(vx_m, cx + skip_size - 1, ox, dx, num_z, dz, true)
+                vy_m = project_axis_coord(vy_m, cy + skip_size - 1, oy, dy, num_z, dz, true)
+            }
+            vz_m = nz_plane
+        }
+    }
+    let wt_f64: f64 = float.from_int(weighted_thickness_fp)
+    let wt_f32: f32 = float.narrow(wt_f64 / 256.0f64)
+    OcclusionProbeResult(
+        solid_voxels,
+        weighted_thickness_fp,
+        weighted_thickness: wt_f32,
+        occluded: solid_voxels > 0u32,
+    )
+}
+
+/// Convenience f32 wrapper for A8 per-source occlusion thickness probe.
+pub fn probe_occlusion(
+    w: World,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    mats: MaterialTable,
+) -> OcclusionProbeResult {
+    let s_ray = ray_fp_from_f32(sx, sy, sz, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let l_ray = ray_fp_from_f32(lx, ly, lz, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    probe_occlusion_fp(w, s_ray.ox, s_ray.oy, s_ray.oz, l_ray.ox, l_ray.oy, l_ray.oz, mats)
+}

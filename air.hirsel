@@ -1,0 +1,366 @@
+// A3 Air connectivity: per-chunk 15-bit face-pair visibility mask computed by
+// word-parallel Kogge-Stone Z-column flood over air, plus Tom Crawley's 2014
+// chunk visibility traversal BFS from the camera chunk.
+/// Reusable zero-alloc scratch for computing a chunk's 15-bit air connectivity mask.
+pub type AirFloodScratch: send {
+    remaining: List[u32],
+    wave: List[u32],
+    in_queue: List[u8],
+    queue: List[u16],
+}
+
+/// Reusable zero-alloc scratch for Tom Crawley chunk visibility traversal BFS.
+pub type VisibilityTraversalScratch: send {
+    // Queue entries packed as: coord + entered_face + dir_mask.
+    q_coords: List[ChunkCoord],
+    q_entered: List[u8],
+    q_dirmask: List[u8],
+    // Visited bitmap for cubic window of diameter `2 * max_radius + 1` (up to 33^3 = 35937).
+    visited: List[u8],
+    visited_clear_list: List[u32],
+}
+
+pub fn air_flood_scratch_new() -> AirFloodScratch {
+    let mut remaining: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut remaining, CHUNK_COLS, 0)
+    let mut wave: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut wave, CHUNK_COLS, 0)
+    let mut in_queue: List[u8] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut in_queue, CHUNK_COLS, 0)
+    let queue: List[u16] = list.with_capacity(CHUNK_COLS)
+    AirFloodScratch(
+        remaining: take remaining,
+        wave: take wave,
+        in_queue: take in_queue,
+        queue: take queue,
+    )
+}
+
+pub fn visibility_scratch_new(max_radius: u64) -> VisibilityTraversalScratch {
+    let side = max_radius * 2 + 1
+    let vol = side * side * side
+    let mut visited: List[u8] = list.with_capacity(vol)
+    list.fill(mut visited, vol, 0)
+    VisibilityTraversalScratch(
+        q_coords: list.with_capacity(vol),
+        q_entered: list.with_capacity(vol),
+        q_dirmask: list.with_capacity(vol),
+        visited: take visited,
+        visited_clear_list: list.with_capacity(vol),
+    )
+}
+
+/// Bit index in 0..14 for unordered face pair (a, b) with a != b and a, b in 0..5.
+pub fn face_pair_bit(a: u8, b: u8) -> u16 noalloc {
+    let lo: u16 = if a < b {
+        int.widen(a)
+    } else {
+        int.widen(b)
+    }
+    let hi: u16 = if a < b {
+        int.widen(b)
+    } else {
+        int.widen(a)
+    }
+    let idx = (lo * (11u16 - lo)) / 2u16 + (hi - lo - 1u16)
+    1u16 << idx
+}
+
+/// True iff face `a` and face `b` are connected through air inside a chunk with mask `air_vis`.
+pub fn air_vis_connected(air_vis: u16, a: u8, b: u8) -> bool noalloc {
+    if a == b {
+        return true
+    }
+    (air_vis & face_pair_bit(a, b)) != 0
+}
+
+// Word-parallel Kogge-Stone occluded fill along the 32-bit Z-column.
+// Propagates every set bit in `seed` up and down through contiguous 1-bits in `air` in 10 bitwise ops.
+fn ks_fill_z(seed: u32, air: u32) -> u32 noalloc {
+    let g = seed & air
+    if g == 0 {
+        return 0
+    }
+    let mut gu = g
+    let mut pu = air
+    gu = gu | (pu & (gu << 1u32))
+    pu = pu & (pu << 1u32)
+    gu = gu | (pu & (gu << 2u32))
+    pu = pu & (pu << 2u32)
+    gu = gu | (pu & (gu << 4u32))
+    pu = pu & (pu << 4u32)
+    gu = gu | (pu & (gu << 8u32))
+    pu = pu & (pu << 8u32)
+    gu = gu | (pu & (gu << 16u32))
+    let mut gd = g
+    let mut pd = air
+    gd = gd | (pd & (gd >> 1u32))
+    pd = pd & (pd >> 1u32)
+    gd = gd | (pd & (gd >> 2u32))
+    pd = pd & (pd >> 2u32)
+    gd = gd | (pd & (gd >> 4u32))
+    pd = pd & (pd >> 4u32)
+    gd = gd | (pd & (gd >> 8u32))
+    pd = pd & (pd >> 8u32)
+    gd = gd | (pd & (gd >> 16u32))
+    gu | gd
+}
+
+fn enqueue_col(mut scratch: AirFloodScratch, ncol: u64, bits: u32) noalloc {
+    let add = bits & scratch.remaining[ncol]
+    if add == 0 {
+        return
+    }
+    scratch.wave[ncol] = scratch.wave[ncol] | add
+    if scratch.in_queue[ncol] == 0 {
+        scratch.in_queue[ncol] = 1
+        let _ = list.push_within(mut scratch.queue, int.truncate(ncol))
+    }
+}
+
+fn flood_from_seed(mut scratch: AirFloodScratch, start_col: u64, start_bit: u32) -> u8 {
+    list.clear(mut scratch.queue)
+    scratch.wave[start_col] = start_bit
+    scratch.in_queue[start_col] = 1
+    let _ = list.push_within(mut scratch.queue, int.truncate(start_col))
+    let mut head: u64 = 0
+    let mut faces_mask: u8 = 0
+    while head < list.len(scratch.queue) {
+        let col: u64 = int.widen(scratch.queue[head])
+        head += 1
+        scratch.in_queue[col] = 0
+        let seed = scratch.wave[col]
+        scratch.wave[col] = 0
+        let avail = scratch.remaining[col]
+        if seed == 0 || avail == 0 {
+            continue
+        }
+        let filled = ks_fill_z(seed, avail)
+        if filled == 0 {
+            continue
+        }
+        scratch.remaining[col] = avail & ~filled
+        let x = col & 31
+        let y = col >> 5
+        if y == 31 {
+            faces_mask = faces_mask | (1u8 << FACE_PY)
+        }
+        if y == 0 {
+            faces_mask = faces_mask | (1u8 << FACE_NY)
+        }
+        if x == 31 {
+            faces_mask = faces_mask | (1u8 << FACE_PX)
+        }
+        if x == 0 {
+            faces_mask = faces_mask | (1u8 << FACE_NX)
+        }
+        if (filled & 0x80000000u32) != 0 {
+            faces_mask = faces_mask | (1u8 << FACE_PZ)
+        }
+        if (filled & 1u32) != 0 {
+            faces_mask = faces_mask | (1u8 << FACE_NZ)
+        }
+        if x > 0 {
+            enqueue_col(mut scratch, col - 1, filled)
+        }
+        if x < 31 {
+            enqueue_col(mut scratch, col + 1, filled)
+        }
+        if y > 0 {
+            enqueue_col(mut scratch, col - 32, filled)
+        }
+        if y < 31 {
+            enqueue_col(mut scratch, col + 32, filled)
+        }
+    }
+    faces_mask
+}
+
+fn add_face_pairs(cur_vis: u16, faces_mask: u8) -> u16 noalloc {
+    let mut vis = cur_vis
+    for a_u in 0u64 .. 6u64 {
+        let a: u8 = int.truncate(a_u)
+        if (faces_mask & (1u8 << a)) != 0 {
+            for b_u in (a_u + 1) .. 6u64 {
+                let b: u8 = int.truncate(b_u)
+                if (faces_mask & (1u8 << b)) != 0 {
+                    vis = vis | face_pair_bit(a, b)
+                }
+            }
+        }
+    }
+    vis
+}
+
+/// Compute the A3 15-bit face-pair air connectivity mask for a 32^3 chunk.
+/// Runs with ZERO allocations under `bound bytes 0`.
+pub fn compute_air_connectivity(c: Chunk, mut scratch: AirFloodScratch) -> u16 {
+    if c.homogeneous_mat == HOMO_AIR || c.occ_l2 == 0 {
+        return AIR_VIS_ALL
+    }
+    if c.homogeneous_mat != HOMO_MIXED || c.and_l2 == 0xFFu8 {
+        return 0
+    }
+    for col in 0u64 .. CHUNK_COLS {
+        scratch.remaining[col] = ~c.occ_l0[col]
+        scratch.wave[col] = 0
+        scratch.in_queue[col] = 0
+    }
+    let mut vis: u16 = 0
+    // Seed floods only from boundary air voxels (voxels touching at least one of the 6 chunk faces).
+    for y in 0u64 .. 32u64 {
+        let y_edge = y == 0 || y == 31
+        let row = y << 5
+        for x in 0u64 .. 32u64 {
+            let col = row | x
+            let boundary_mask: u32 = if y_edge || x == 0 || x == 31 {
+                FULL_U32
+            } else {
+                0x80000001u32
+            }
+            let mut seeds = scratch.remaining[col] & boundary_mask
+            while seeds != 0 {
+                let bit_idx: u32 = int.trailing_zeros(seeds)
+                let start_bit: u32 = 1u32 << bit_idx
+                let faces_mask = flood_from_seed(mut scratch, col, start_bit)
+                vis = add_face_pairs(vis, faces_mask)
+                if vis == AIR_VIS_ALL {
+                    return AIR_VIS_ALL
+                }
+                seeds = scratch.remaining[col] & boundary_mask
+            }
+        }
+    }
+    vis
+}
+
+/// Recompute and store `c.air_vis` in place (zero allocation).
+pub fn update_chunk_air_vis(mut c: Chunk, mut scratch: AirFloodScratch) -> u16 {
+    let vis = compute_air_connectivity(c, mut scratch)
+    c.air_vis = vis
+    vis
+}
+
+fn step_chunk_dir(c: ChunkCoord, dir: u8) -> ChunkCoord noalloc {
+    if dir == FACE_PY {
+        ChunkCoord(x: c.x, y: c.y + 1, z: c.z)
+    } else if dir == FACE_NY {
+        ChunkCoord(x: c.x, y: c.y - 1, z: c.z)
+    } else if dir == FACE_PX {
+        ChunkCoord(x: c.x + 1, y: c.y, z: c.z)
+    } else if dir == FACE_NX {
+        ChunkCoord(x: c.x - 1, y: c.y, z: c.z)
+    } else if dir == FACE_PZ {
+        ChunkCoord(x: c.x, y: c.y, z: c.z + 1)
+    } else {
+        ChunkCoord(x: c.x, y: c.y, z: c.z - 1)
+    }
+}
+
+/// Tom Crawley's 2014 chunk visibility traversal BFS from `cam_chunk` up to `max_radius` (Chebyshev).
+/// A chunk may be exited through face `out_f` only if `air_vis` connects `entered_face` to `out_f`,
+/// and traversal never steps backwards along an axis it has already moved along.
+pub fn traverse_visible_chunks(
+    w: World,
+    cam_chunk: ChunkCoord,
+    max_radius: i32,
+    mut scratch: VisibilityTraversalScratch,
+    mut out_visible: List[ChunkCoord],
+) {
+    list.clear(mut out_visible)
+    list.clear(mut scratch.q_coords)
+    list.clear(mut scratch.q_entered)
+    list.clear(mut scratch.q_dirmask)
+    if max_radius < 0 {
+        return
+    }
+    let rad_u: u64 = int.narrow(max_radius)
+    let side = rad_u * 2 + 1
+    let side_sq = side * side
+    let vol = side * side_sq
+    // Clear previously visited cells only.
+    for idx in scratch.visited_clear_list {
+        let i: u64 = int.widen(idx)
+        if i < list.len(scratch.visited) {
+            scratch.visited[i] = 0
+        }
+    }
+    list.clear(mut scratch.visited_clear_list)
+    if list.len(scratch.visited) < vol {
+        list.reserve(mut scratch.visited, vol - list.len(scratch.visited))
+        while list.len(scratch.visited) < vol {
+            list.push(mut scratch.visited, 0)
+        }
+    }
+    let center_idx = rad_u * side_sq + rad_u * side + rad_u
+    scratch.visited[center_idx] = 1
+    list.push(mut scratch.visited_clear_list, int.truncate(center_idx))
+    list.push(mut scratch.q_coords, cam_chunk)
+    list.push(mut scratch.q_entered, 6u8)
+    list.push(mut scratch.q_dirmask, 0u8)
+    let mut head: u64 = 0
+    while head < list.len(scratch.q_coords) {
+        let cur = scratch.q_coords[head]
+        let entered = scratch.q_entered[head]
+        let dirmask = scratch.q_dirmask[head]
+        head += 1
+        list.push(mut out_visible, cur)
+        let vis: u16 = match world_chunk_slot(w, cur) {
+            Some(slot) => w.chunks[slot].air_vis,
+            None => AIR_VIS_ALL,
+        }
+        for out_u in 0u64 .. 6u64 {
+            let out_f: u8 = int.truncate(out_u)
+            if out_f == entered {
+                continue
+            }
+            let opp = opposite_face(out_f)
+            // Never step backwards along any axis already stepped.
+            if (dirmask & (1u8 << opp)) != 0 {
+                continue
+            }
+            if entered != 6u8 && !air_vis_connected(vis, entered, out_f) {
+                continue
+            }
+            let nc = step_chunk_dir(cur, out_f)
+            let rx = nc.x - cam_chunk.x
+            let ry = nc.y - cam_chunk.y
+            let rz = nc.z - cam_chunk.z
+            if rx < -max_radius || rx > max_radius || ry < -max_radius || ry > max_radius || rz <
+                -max_radius || rz > max_radius {
+                continue
+            }
+            let ux: u64 = int.narrow(rx + max_radius)
+            let uy: u64 = int.narrow(ry + max_radius)
+            let uz: u64 = int.narrow(rz + max_radius)
+            let vidx = uy * side_sq + ux * side + uz
+            if scratch.visited[vidx] != 0 {
+                continue
+            }
+            scratch.visited[vidx] = 1
+            list.push(mut scratch.visited_clear_list, int.truncate(vidx))
+            list.push(mut scratch.q_coords, nc)
+            list.push(mut scratch.q_entered, opp)
+            list.push(mut scratch.q_dirmask, dirmask | (1u8 << out_f))
+        }
+    }
+}
+
+/// Sound Fog-of-War prefilter: returns true iff Tom Crawley's traversal from `src_chunk`
+/// can reach `dst_chunk` through connected chunk air passages.
+pub fn has_air_path(
+    w: World,
+    src_chunk: ChunkCoord,
+    dst_chunk: ChunkCoord,
+    max_radius: i32,
+    mut scratch: VisibilityTraversalScratch,
+) -> bool {
+    let mut visible: List[ChunkCoord] = list.new()
+    traverse_visible_chunks(w, src_chunk, max_radius, mut scratch, mut visible)
+    for c in visible {
+        if c == dst_chunk {
+            return true
+        }
+    }
+    false
+}

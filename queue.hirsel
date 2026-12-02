@@ -1,0 +1,251 @@
+// Remesh queue: per-chunk monotonic u32 revision, urgent/normal dual queues,
+// in-flight deduplication with redirty flag, and selective boundary neighbor propagation
+// (PROSPECT §2, upgraded Luanti pattern).
+pub type RemeshPriority: key + send + cross = Urgent | Normal
+
+pub type RemeshJob: key + send + cross {
+    coord: ChunkCoord,
+    rev: u32,
+    global_epoch: u16,
+    priority: RemeshPriority,
+}
+
+const QSTATE_IDLE: u8 = 0
+
+const QSTATE_QUEUED_NORMAL: u8 = 1
+
+const QSTATE_QUEUED_URGENT: u8 = 2
+
+const QSTATE_INFLIGHT: u8 = 3
+
+const QSTATE_INFLIGHT_REDIRTY_NORMAL: u8 = 4
+
+const QSTATE_INFLIGHT_REDIRTY_URGENT: u8 = 5
+
+pub type RemeshQueue: send {
+    urgent: List[ChunkCoord],
+    urgent_head: u64,
+    normal: List[ChunkCoord],
+    normal_head: u64,
+    state: Map[ChunkCoord, u8],
+    revs: Map[ChunkCoord, u32],
+    global_epoch: u16,
+}
+
+pub fn remesh_queue_new() -> RemeshQueue noalloc {
+    RemeshQueue(
+        urgent: list.new(),
+        urgent_head: 0,
+        normal: list.new(),
+        normal_head: 0,
+        state: map.new(),
+        revs: map.new(),
+        global_epoch: 0,
+    )
+}
+
+pub fn remesh_bump_global_epoch(mut q: RemeshQueue) noalloc {
+    q.global_epoch = int.wrapping_add(q.global_epoch, 1)
+}
+
+pub fn remesh_chunk_rev(q: RemeshQueue, coord: ChunkCoord) -> u32 {
+    match option.copied(map.get(q.revs, coord)) {
+        Some(r) => r,
+        None => 0,
+    }
+}
+
+pub fn remesh_pending_count(q: RemeshQueue) -> u64 noalloc {
+    (list.len(q.urgent) - q.urgent_head) + (list.len(q.normal) - q.normal_head)
+}
+
+fn enqueue_raw(mut q: RemeshQueue, coord: ChunkCoord, priority: RemeshPriority) {
+    match priority {
+        Urgent => list.push(mut q.urgent, coord),
+        Normal => list.push(mut q.normal, coord),
+    }
+}
+
+/// Mark a chunk dirty, increment its per-chunk revision, and coalesce into urgent/normal queue.
+/// If currently in-flight, records a redirty flag so it re-enqueues immediately on completion.
+pub fn remesh_mark_chunk(mut q: RemeshQueue, coord: ChunkCoord, priority: RemeshPriority) -> u32 {
+    let next_rev = int.wrapping_add(remesh_chunk_rev(q, coord), 1)
+    let _ = map.insert(mut q.revs, coord, next_rev)
+    let cur_state = match option.copied(map.get(q.state, coord)) {
+        Some(s) => s,
+        None => QSTATE_IDLE,
+    }
+    if cur_state == QSTATE_IDLE {
+        let new_state = match priority {
+            Urgent => QSTATE_QUEUED_URGENT,
+            Normal => QSTATE_QUEUED_NORMAL,
+        }
+        let _ = map.insert(mut q.state, coord, new_state)
+        enqueue_raw(mut q, coord, priority)
+    } else if cur_state == QSTATE_QUEUED_NORMAL {
+        if priority == Urgent {
+            // Promote to urgent queue; stale normal entry will be skipped on pop.
+            let _ = map.insert(mut q.state, coord, QSTATE_QUEUED_URGENT)
+            enqueue_raw(mut q, coord, Urgent)
+        }
+    } else if cur_state == QSTATE_INFLIGHT {
+        let new_state = match priority {
+            Urgent => QSTATE_INFLIGHT_REDIRTY_URGENT,
+            Normal => QSTATE_INFLIGHT_REDIRTY_NORMAL,
+        }
+        let _ = map.insert(mut q.state, coord, new_state)
+    } else if cur_state == QSTATE_INFLIGHT_REDIRTY_NORMAL && priority == Urgent {
+        let _ = map.insert(mut q.state, coord, QSTATE_INFLIGHT_REDIRTY_URGENT)
+    }
+    next_rev
+}
+
+/// Mark a voxel dirty and selectively dirty only touched boundary neighbors (face/edge/corner),
+/// skipping homogeneous air neighbors (PROSPECT §2).
+pub fn remesh_mark_voxel_dirty(
+    mut q: RemeshQueue,
+    w: World,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    priority: RemeshPriority,
+) {
+    let coord = voxel_to_chunk(wx, wy, wz)
+    let _ = remesh_mark_chunk(mut q, coord, priority)
+    let lx = local_mod32(wx)
+    let ly = local_mod32(wy)
+    let lz = local_mod32(wz)
+    let dx_lo: i32 = if lx == 0 {
+        -1
+    } else {
+        0
+    }
+    let dx_hi: i32 = if lx == 31 {
+        1
+    } else {
+        0
+    }
+    let dy_lo: i32 = if ly == 0 {
+        -1
+    } else {
+        0
+    }
+    let dy_hi: i32 = if ly == 31 {
+        1
+    } else {
+        0
+    }
+    let dz_lo: i32 = if lz == 0 {
+        -1
+    } else {
+        0
+    }
+    let dz_hi: i32 = if lz == 31 {
+        1
+    } else {
+        0
+    }
+    let mut dy = dy_lo
+    while dy <= dy_hi {
+        let mut dx = dx_lo
+        while dx <= dx_hi {
+            let mut dz = dz_lo
+            while dz <= dz_hi {
+                if dx != 0 || dy != 0 || dz != 0 {
+                    let nc = ChunkCoord(x: coord.x + dx, y: coord.y + dy, z: coord.z + dz)
+                    if let Some(slot) = world_chunk_slot(w, nc) {
+                        if w.chunks[slot].homogeneous_mat != HOMO_AIR && w.chunks[slot].occ_l2 !=
+                            0 {
+                            let _ = remesh_mark_chunk(mut q, nc, priority)
+                        }
+                    }
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+fn compact_if_empty(mut xs: List[ChunkCoord], mut head: u64) {
+    if head >= list.len(xs) {
+        list.clear(mut xs)
+        head = 0
+    }
+}
+
+/// Pop the next remesh job, always draining urgent before normal, and mark it in-flight.
+pub fn remesh_pop(mut q: RemeshQueue) -> Option[RemeshJob] {
+    while q.urgent_head < list.len(q.urgent) {
+        let coord = q.urgent[q.urgent_head]
+        q.urgent_head += 1
+        let st = match option.copied(map.get(q.state, coord)) {
+            Some(s) => s,
+            None => QSTATE_IDLE,
+        }
+        if st == QSTATE_QUEUED_URGENT {
+            let _ = map.insert(mut q.state, coord, QSTATE_INFLIGHT)
+            if q.urgent_head >= list.len(q.urgent) {
+                list.clear(mut q.urgent)
+                q.urgent_head = 0
+            }
+            return Some(RemeshJob(
+                coord,
+                rev: remesh_chunk_rev(q, coord),
+                global_epoch: q.global_epoch,
+                priority: Urgent,
+            ))
+        }
+    }
+    if q.urgent_head >= list.len(q.urgent) && list.len(q.urgent) > 0 {
+        list.clear(mut q.urgent)
+        q.urgent_head = 0
+    }
+    while q.normal_head < list.len(q.normal) {
+        let coord = q.normal[q.normal_head]
+        q.normal_head += 1
+        let st = match option.copied(map.get(q.state, coord)) {
+            Some(s) => s,
+            None => QSTATE_IDLE,
+        }
+        if st == QSTATE_QUEUED_NORMAL {
+            let _ = map.insert(mut q.state, coord, QSTATE_INFLIGHT)
+            if q.normal_head >= list.len(q.normal) {
+                list.clear(mut q.normal)
+                q.normal_head = 0
+            }
+            return Some(RemeshJob(
+                coord,
+                rev: remesh_chunk_rev(q, coord),
+                global_epoch: q.global_epoch,
+                priority: Normal,
+            ))
+        }
+    }
+    if q.normal_head >= list.len(q.normal) && list.len(q.normal) > 0 {
+        list.clear(mut q.normal)
+        q.normal_head = 0
+    }
+    None
+}
+
+/// Complete an in-flight remesh job. Returns true iff the result is fresh (rev and epoch match);
+/// returns false if stale (caller should drop it). Automatically re-enqueues if redirtied.
+pub fn remesh_complete(mut q: RemeshQueue, coord: ChunkCoord, finished_rev: u32,
+    finished_epoch: u16) -> bool {
+    let st = match option.copied(map.get(q.state, coord)) {
+        Some(s) => s,
+        None => QSTATE_IDLE,
+    }
+    if st == QSTATE_INFLIGHT_REDIRTY_URGENT {
+        let _ = map.insert(mut q.state, coord, QSTATE_QUEUED_URGENT)
+        enqueue_raw(mut q, coord, Urgent)
+    } else if st == QSTATE_INFLIGHT_REDIRTY_NORMAL {
+        let _ = map.insert(mut q.state, coord, QSTATE_QUEUED_NORMAL)
+        enqueue_raw(mut q, coord, Normal)
+    } else if st == QSTATE_INFLIGHT {
+        let _ = map.insert(mut q.state, coord, QSTATE_IDLE)
+    }
+    finished_rev == remesh_chunk_rev(q, coord) && finished_epoch == q.global_epoch
+}
