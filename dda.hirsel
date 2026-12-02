@@ -349,7 +349,7 @@ fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode:
                     if !chunk_l2_or(chunk, ox_c, oy_c, oz_c) {
                         // Bit-count skip: if no other octants in chunk are solid, skip whole 32^3 chunk;
                         // otherwise skip this empty 16^3 octant.
-                        if int.count_ones(chunk.occ_l2) == 0u32 {
+                        if chunk.occ_l2 == 0u8 {
                             skip_size = 32
                         } else {
                             skip_size = 16
@@ -375,14 +375,14 @@ fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode:
                         let by = ly >> 2
                         let bz = lz >> 2
                         if !chunk_l1_or(chunk, bx, by, bz) {
-                            // Bit-count skip at L1: inspect the 2x2x2 sub-octant brick mask via count_ones.
+                            // Skip an empty 2x2x2 L1 sub-octant.
                             let sub_x = bx & 6
                             let sub_y = by & 6
                             let sub_z = bz & 6
                             let sub_mask = (3u64 << ((sub_y << 3) | sub_x)) | (3u64 << (((sub_y +
                                 1) << 3) | sub_x))
                             let sub_or = (chunk.occ_l1[sub_z] | chunk.occ_l1[sub_z + 1]) & sub_mask
-                            if int.count_ones(sub_or) == 0u32 {
+                            if sub_or == 0 {
                                 skip_size = 8
                             } else {
                                 skip_size = 4

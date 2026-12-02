@@ -149,7 +149,7 @@ pub fn pack_quad4(x: u32, y: u32, z: u32, w_m1: u32, h_m1: u32, mat_lo: u32) -> 
         ((h_m1 & 31u32) << 20u32) | ((mat_lo & 0x7Fu32) << 25u32)
 }
 
-/// Corner AO rule (4-neighbor diagonal-gated, Veloren / Minecraft smooth AO).
+/// Corner ambient occlusion, with the diagonal gated by both side neighbors.
 pub fn corner_ao(s1: u32, s2: u32, c: u32) -> u32 noalloc {
     if s1 != 0 && s2 != 0 {
         0
@@ -259,12 +259,11 @@ fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: Lis
 }
 
 fn store_u32x4_from_u64x4(mut dst: List[u32], at: u64, v: Simd[u64, 4]) noalloc {
-    let mut tmp: Inline[u64, 4] =[0; 4]
-    inline.set_lanes(mut tmp, 0, v)
-    dst[at] = int.truncate(tmp[0])
-    dst[at + 1] = int.truncate(tmp[1])
-    dst[at + 2] = int.truncate(tmp[2])
-    dst[at + 3] = int.truncate(tmp[3])
+    let packet: Simd[u8, 32] = simd.cast(v)
+    let low_words: Simd[u8, 16] = simd.swizzle(packet, simd.from([0u8, 1, 2, 3, 8, 9, 10, 11, 16,
+        17, 18, 19, 24, 25, 26, 27]))
+    let words: Simd[u32, 4] = simd.cast(low_words)
+    list.set_lanes(mut dst, at, words)
 }
 
 // Step 2: SIMD 6-direction bitwise face culling (Simd[u64, 4], 256 iterations total).

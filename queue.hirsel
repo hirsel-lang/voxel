@@ -1,6 +1,5 @@
 // Remesh queue: per-chunk monotonic u32 revision, urgent/normal dual queues,
-// in-flight deduplication with redirty flag, and selective boundary neighbor propagation
-// (PROSPECT §2, upgraded Luanti pattern).
+// in-flight deduplication with a redirty flag, and selective boundary neighbor propagation.
 pub type RemeshPriority: key + send + cross = Urgent | Normal
 
 pub type RemeshJob: key + send + cross {
