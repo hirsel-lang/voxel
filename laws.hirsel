@@ -126,22 +126,23 @@ fn oracle_face_ao(
     let mut c11: u32 = 0
     let mut c01: u32 = 0
     if dir == FACE_PY || dir == FACE_NY {
-        u_m = if oracle_solid_at(c, use_world, w, coord, ax, ay, az - 1) {
+        // U = X, V = Z
+        u_m = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az) {
             1u32
         } else {
             0u32
         }
-        u_p = if oracle_solid_at(c, use_world, w, coord, ax, ay, az + 1) {
+        u_p = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az) {
             1u32
         } else {
             0u32
         }
-        v_m = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az) {
+        v_m = if oracle_solid_at(c, use_world, w, coord, ax, ay, az - 1) {
             1u32
         } else {
             0u32
         }
-        v_p = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az) {
+        v_p = if oracle_solid_at(c, use_world, w, coord, ax, ay, az + 1) {
             1u32
         } else {
             0u32
@@ -151,7 +152,7 @@ fn oracle_face_ao(
         } else {
             0u32
         }
-        c10 = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az + 1) {
+        c10 = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az - 1) {
             1u32
         } else {
             0u32
@@ -161,7 +162,7 @@ fn oracle_face_ao(
         } else {
             0u32
         }
-        c01 = if oracle_solid_at(c, use_world, w, coord, ax + 1, ay, az - 1) {
+        c01 = if oracle_solid_at(c, use_world, w, coord, ax - 1, ay, az + 1) {
             1u32
         } else {
             0u32
@@ -335,12 +336,12 @@ fn verify_mesh_against_oracle(
         let dir_u: u64 = int.widen(dir)
         let f_base = dir_u * 1024
         if dir == FACE_PY || dir == FACE_NY {
-            assert(qx + qh <= 32 && qz + qw <= 32)
+            assert(qx + qw <= 32 && qz + qh <= 32)
             for dv in 0u64 .. qh {
                 for du in 0u64 .. qw {
-                    let vx = qx + dv
+                    let vx = qx + du
                     let vy = qy
-                    let vz = qz + du
+                    let vz = qz + dv
                     let idx = f_base + ((vy << 5) | vx)
                     let bit: u32 = 1u32 << (int.truncate(vz) : u32)
                     assert((raster[idx] & bit) == 0u32)
@@ -765,7 +766,7 @@ fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_
 // across x86_64 Linux and aarch64 Darwin. Computed on x86_64 Linux and written
 // by hand below.
 const V1_EXPECTED_SHA256: String =
-    "564a00b5c532e7a0438ab434ada5c4f0262ab0706805b827212d1efb69798c01"
+    "24ed296bd3821c8408e4dfbcc6d303d5a2cd8b3cda779de6d50051bac83b0823"
 
 /// V1: Catches any ISA-, backend-, or float-rounding divergence across x86_64/aarch64
 /// and Cranelift/LLVM by hashing a full replay of carves, collapses, DDA rays,
@@ -912,6 +913,38 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
     hash_chunk_into(mut h, decoded_c0)
     let got_hex = digest_to_hex(std.sha256.finish(h))
     assert(got_hex == V1_EXPECTED_SHA256)
+    Ok(())
+}
+
+@test
+// Bug: a ±Y quad whose u runs along z, where every consumer (the gfx shader and the Quad8 layout
+// table) reads +Y corners as (x + u, y + 1, z + v). A 3 (x) by 2 (z) slab at x 4..7, y 5, z 7..9
+// must give, for both +Y and -Y, one quad at (4, 5, 7) with width 3 along x and height 2 along z.
+fn m1_y_faces_run_u_along_x() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut mscratch = mesher_scratch_new()
+    let mut mout = mesh_output_new(64)
+    let mut slab = chunk_mixed_empty()
+    for x in 4u64 .. 7u64 {
+        for z in 7u64 .. 9u64 {
+            let _ = chunk_set_voxel(mut slab, x, 5, z, TEST_MAT_STONE)
+        }
+    }
+    mesh_chunk(slab, mats, true, mut mscratch, mut mout)
+    let mut seen_y: u64 = 0
+    for qi in 0u64 .. int.widen(mout.quad_count) {
+        let w0: u32 = list.word_le(mout.quad8_bytes, qi * 8)
+        let dir = (w0 >> 25u32) & 7u32
+        if dir == 0u32 || dir == 1u32 {
+            assert((w0 & 31u32) == 4u32)
+            assert(((w0 >> 5u32) & 31u32) == 5u32)
+            assert(((w0 >> 10u32) & 31u32) == 7u32)
+            assert(((w0 >> 15u32) & 31u32) == 2u32)
+            assert(((w0 >> 20u32) & 31u32) == 1u32)
+            seen_y += 1
+        }
+    }
+    assert(seen_y == 2u64)
     Ok(())
 }
 
