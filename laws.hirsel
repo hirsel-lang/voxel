@@ -85,7 +85,7 @@ fn oracle_bit(c: Chunk, use_world: bool, w: World, coord: ChunkCoord, ix: i32, i
     }
 }
 
-// AO key per Quad8 corner, read off the corner table (gfx docs/layouts.md): corner k sits at local
+// AO key per Quad8 corner, read off the corner table: corner k sits at local
 // (u, v) with u = w for k in {1, 2} and v = h for k in {2, 3}; (U, V) is the world step of local
 // u and v for the face, mirrored on -Y (v) and on -X and -Z (u).
 fn oracle_face_ao(
@@ -662,7 +662,7 @@ fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_
 // across x86_64 Linux and aarch64 Darwin. Computed on x86_64 Linux and written
 // by hand below.
 const V1_EXPECTED_SHA256: String =
-    "0be7b28ac7281d506792245ce26b807a2a207e23071ec5ebe040ce4f3d40a050"
+    "60c4465dab6ae7984a0df6ddff2e758cdf1f0b6d35ea8acc34768b545a90cc8a"
 
 /// V1: Catches any ISA-, backend-, or float-rounding divergence across x86_64/aarch64
 /// and Cranelift/LLVM by hashing a full replay of carves, collapses, DDA rays,
@@ -720,7 +720,8 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
         remesh_mark_voxel_dirty(mut q, w, cx, cy, cz, Urgent)
     }
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(4096)
-    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(1024)
+    let debris_capacity = world_chunk_count(w) * CHUNK_VOXELS
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(debris_capacity)
     let mut ticks: u32 = 0
     loop {
         ticks += 1
@@ -813,9 +814,8 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
 }
 
 @test
-// Bug: a ±Y quad whose u runs along z, where every consumer (the gfx shader and the Quad8 layout
-// table) reads +Y corners as (x + u, y + 1, z + v). A 3 (x) by 2 (z) slab at x 4..7, y 5, z 7..9
-// must give, for both +Y and -Y, one quad at (4, 5, 7) with width 3 along x and height 2 along z.
+// Bug: a ±Y quad whose u runs along z. Quad8 places +Y corners at (x + u, y + 1, z + v).
+// The 3 by 2 slab must give one quad per Y face with width 3 along x and height 2 along z.
 fn m1_y_faces_run_u_along_x() -> Result[(), ()] {
     let mats = test_materials()
     let mut mscratch = mesher_scratch_new()
@@ -846,7 +846,7 @@ fn m1_y_faces_run_u_along_x() -> Result[(), ()] {
 
 @test
 // Bug: a -Y, -X or -Z face that stores each corner's AO at the mirrored corner. The Quad8 corner
-// table (gfx docs/layouts.md) mirrors v on -Y and u on -X and -Z, so corner c of a negative face
+// table mirrors v on -Y and u on -X and -Z, so corner c of a negative face
 // sits at the other tangent end from corner c of the positive face. A lone voxel at (5, 5, 5) gets
 // one solid neighbour at each of its 8 vertex neighbours in turn. That neighbour is the diagonal of
 // exactly one corner on each of three faces (AO 2) and touches no other corner (AO 3). The hit
@@ -1264,7 +1264,7 @@ fn run_collapse_to_convergence(
 fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
     let mats = test_materials()
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(4096)
-    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(1024)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(CHUNK_VOXELS)
     // Test 1: A single 4x4x4 brick holding TWO UNCONNECTED WALLS.
     let mut w1 = world_new()
     add_mixed_chunk(mut w1, ChunkCoord(x: 0, y: 0, z: 0))
@@ -1290,6 +1290,7 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
         }
     }
     assert_world_matches_ground_bfs(w1, 16, 16, 16, 0, mats)
+    list.clear(mut out_debris)
     // Test 2: Two bricks whose faces touch the shared boundary plane at DISJOINT coordinates.
     let mut w2 = world_new()
     add_mixed_chunk(mut w2, ChunkCoord(x: 0, y: 0, z: 0))
@@ -1316,6 +1317,7 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
     assert(world_is_solid(w2, 3, 4, 0))
     assert(!world_is_solid(w2, 4, 7, 3))
     assert_world_matches_ground_bfs(w2, 16, 16, 16, 0, mats)
+    list.clear(mut out_debris)
     // Test 3: Bridged structures severed under a tight work budget (forced multi-tick suspension).
     let mut w3 = world_new()
     add_mixed_chunk(mut w3, ChunkCoord(x: 0, y: 0, z: 0))
@@ -1379,7 +1381,7 @@ fn a2_collapse_command_replay_matches_authority() -> Result[(), ()] {
     let _ = apply_carve_cmd(mut wr, sever)
     collapse_notify_box_carved(mut solver, wa, 3, 1, 0, 4, 4, 4, mats)
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(4096)
-    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(1024)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(CHUNK_VOXELS)
     let _ = run_collapse_to_convergence(mut solver, mut wa, 50000, mut out_carves, mut out_debris)
     for z in 0i32 .. 4i32 {
         for y in 4i32 .. 8i32 {
@@ -1397,6 +1399,46 @@ fn a2_collapse_command_replay_matches_authority() -> Result[(), ()] {
             }
         }
     }
+    Ok(())
+}
+
+/// A2: Every detached voxel contributes one debris command with its original material.
+@test
+fn a2_collapse_debris_preserves_voxel_material() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut w = split_brick_world()
+    let materials: Inline[u8, 4] = [TEST_MAT_METAL, 255u8, TEST_MAT_STONE, TEST_MAT_METAL]
+    for y in 4i32 .. 12i32 {
+        for z in 0i32 .. 4i32 {
+            let _ = world_set_voxel(mut w, 3, y, z, materials[int.narrow(z)])
+        }
+    }
+    let mut solver = collapse_solver_new(w, 0, 60u16, 4096, 512, mats)
+    assert(apply_carve_cmd(mut w, make_box_carve_cmd(3, 1, 0, 1, 3, 4, 1)) == 12u32)
+    collapse_notify_box_carved(mut solver, w, 3, 1, 0, 4, 4, 4, mats)
+    let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(32)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(32)
+    let zero_alloc = bound bytes 0 {
+        let _ = run_collapse_to_convergence(mut solver, mut w, 50000, mut out_carves,
+            mut out_debris)
+    }
+    let _ = result.unwrap(zero_alloc)
+    let mut seen: Inline[bool, 32] = [false; 32]
+    for cmd in out_debris {
+        let y: i32 = int.widen(cmd.y)
+        let z: i32 = int.widen(cmd.z)
+        assert(cmd.x == 3 && y >= 4 && y < 12 && z >= 0 && z < 4)
+        let idx: u64 = int.narrow((y - 4) * 4 + z)
+        assert(!seen[idx])
+        seen[idx] = true
+        assert(cmd.material_id == materials[int.narrow(z)])
+        assert(cmd.cluster_id == out_debris[0].cluster_id)
+        assert(world_material(w, 3, y, z) == MAT_AIR)
+    }
+    for idx in 0u64 .. 32u64 {
+        assert(seen[idx])
+    }
+    assert(world_material(w, 0, 4, 0) == TEST_MAT_METAL)
     Ok(())
 }
 
@@ -1477,7 +1519,7 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
     let mut air_scratch = air_flood_scratch_new()
     let mut solver = collapse_solver_new(w, 0, 32u16, 8192, 1024, mats)
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(2048)
-    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(512)
+    let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(CHUNK_VOXELS)
     let dummy = chunk_air()
     let mut rle_buf: Bytes = list.with_capacity(65536)
     encode_chunk_rle(w.chunks[0], false, dummy, mut rle_buf)

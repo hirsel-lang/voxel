@@ -1,4 +1,4 @@
-// Carve and edit commands: 12-byte wire-compatible VoxelCarveCmd and DebrisSpawnCmd,
+// Wire commands for voxel edits and debris,
 // plus zero-alloc sphere/box/voxel/brick carves that replay identically across ISAs.
 pub const CMD_SPHERE_CARVE: u8 = 1
 
@@ -28,13 +28,15 @@ pub type VoxelCarveCmd: key + send + cross + codec {
     seq: u16,
 }
 
-/// Fixed 12-byte deterministic debris spawn command emitted on structural collapse (PROSPECT §4).
+/// Debris from one voxel cleared by structural collapse. The coordinates and
+/// material ID come from that voxel, and commands in a cluster share a cluster ID.
 pub type DebrisSpawnCmd: key + send + cross + codec {
     cluster_id: u32,
     x: i16,
     y: i16,
     z: i16,
     vel_packed: u16,
+    material_id: u8,
 }
 
 pub fn make_sphere_carve_cmd(x: i16, y: i16, z: i16, radius: u8, seq: u16) ->

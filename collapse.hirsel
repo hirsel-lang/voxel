@@ -965,7 +965,6 @@ type DetachedEntry: key + send + cross {
     chunk_coord: ChunkCoord,
     brick_idx: u16,
     bits: u64,
-    sort_key: u64,
     seq: u16,
 }
 
@@ -993,7 +992,6 @@ fn prepare_detached_count(mut s: CollapseSolver) -> u64 {
 fn pop_detached_entry(mut s: CollapseSolver, idx: u64) -> DetachedEntry noalloc {
     let nid = s.detached[idx]
     let n = s.nodes[int.widen(nid)]
-    let sk = s.sort_keys[idx]
     let seq = s.next_seq
     s.next_seq = int.wrapping_add(s.next_seq, 1)
     unlink_brick_node(mut s, nid)
@@ -1003,7 +1001,6 @@ fn pop_detached_entry(mut s: CollapseSolver, idx: u64) -> DetachedEntry noalloc 
         chunk_coord: n.chunk_coord,
         brick_idx: n.brick_idx,
         bits: n.bits,
-        sort_key: sk,
         seq,
     )
 }
@@ -1036,12 +1033,75 @@ fn emit_cleared_mask_cmds(
     }
 }
 
+fn emit_detached_debris(
+    s: CollapseSolver,
+    w: World,
+    cluster_limit: u64,
+    mut out_debris: List[DebrisSpawnCmd],
+) -> u32 noalloc {
+    let count = list.len(s.detached)
+    let output_start = list.len(out_debris)
+    let mut clusters: u32 = 0
+    let mut start: u64 = 0
+    while start < count {
+        let end = if count - start < cluster_limit {
+            count
+        } else {
+            start + cluster_limit
+        }
+        let mut cluster_id = 0x811C9DC5u32
+        for i in start .. end {
+            let key: u32 = int.truncate(s.sort_keys[i])
+            cluster_id = int.wrapping_mul(cluster_id ^ key, 0x01000193u32)
+        }
+        let vel_packed: u16 = int.truncate((end - start) & 0x3Fu64)
+        let cluster_start = list.len(out_debris)
+        for i in start .. end {
+            let node = s.nodes[int.widen(s.detached[i])]
+            let c = w.chunks[int.widen(node.chunk_slot)]
+            if c.homogeneous_mat != HOMO_MIXED {
+                continue
+            }
+            let bi: u64 = int.widen(node.brick_idx)
+            let bx = bi & 7
+            let by = (bi >> 3) & 7
+            let bz = (bi >> 6) & 7
+            let mut mask = chunk_brick_bits(c, bx, by, bz) & node.bits
+            while mask != 0 {
+                let bit: u64 = int.widen(int.trailing_zeros(mask))
+                mask = mask & (mask - 1)
+                let x = (bx << 2) + ((bit >> 2) & 3)
+                let y = (by << 2) + (bit >> 4)
+                let z = (bz << 2) + (bit & 3)
+                let cmd = DebrisSpawnCmd(
+                    cluster_id,
+                    x: int.truncate((node.chunk_coord.x << 5i32) + (int.narrow(x) : i32)),
+                    y: int.truncate((node.chunk_coord.y << 5i32) + (int.narrow(y) : i32)),
+                    z: int.truncate((node.chunk_coord.z << 5i32) + (int.narrow(z) : i32)),
+                    vel_packed,
+                    material_id: chunk_material(c, x, y, z),
+                )
+                if !list.push_within(mut out_debris, cmd) {
+                    list.truncate(mut out_debris, output_start)
+                    fail("collapse debris buffer is too small")
+                }
+            }
+        }
+        if list.len(out_debris) > cluster_start {
+            clusters += 1
+        }
+        start = end
+    }
+    clusters
+}
+
 /// Run one deterministic Even-Shiloach maintenance tick that spends at most `work_budget` units
 /// (one per bucket decision or notified face direction) and resumes where the last tick stopped.
 /// When converged, clears all truly unsupported `(brick, component)` voxels from `World`
-/// and emits deterministic 12-byte `VoxelCarveCmd` and `DebrisSpawnCmd` (grouped by up to
-/// `max_cluster_bricks` components per debris cluster) into caller-preallocated buffers.
-/// Runs with ZERO heap allocations under `bound bytes 0`!
+/// and appends deterministic carve commands and one debris command per cleared voxel.
+/// Debris commands are grouped by up to `max_cluster_bricks` components per cluster.
+/// The caller must preallocate room for the commands. If the debris buffer lacks room,
+/// the step fails before clearing any voxels. Runs with zero heap allocations.
 pub fn collapse_step(
     mut solver: CollapseSolver,
     mut w: World,
@@ -1069,18 +1129,13 @@ pub fn collapse_step(
             debris_clusters: 0,
         )
     }
-    let cluster_limit: u32 = if max_cluster_bricks == 0u32 {
-        1u32
+    let cluster_limit: u64 = if max_cluster_bricks == 0u32 {
+        1u64
     } else {
-        max_cluster_bricks
+        int.widen(max_cluster_bricks)
     }
+    let debris_clusters = emit_detached_debris(solver, w, cluster_limit, mut out_debris)
     let mut cleared_voxels: u32 = 0
-    let mut debris_clusters: u32 = 0
-    let mut cluster_count: u32 = 0
-    let mut cluster_hash: u32 = 0x811C9DC5u32
-    let mut cluster_ax: i16 = 0
-    let mut cluster_ay: i16 = 0
-    let mut cluster_az: i16 = 0
     for i in 0u64 .. write_pos {
         let entry = pop_detached_entry(mut solver, i)
         let cslot: u64 = int.widen(entry.chunk_slot)
@@ -1091,32 +1146,6 @@ pub fn collapse_step(
             cleared_voxels += clear_brick_mask_chunk(mut w.chunks[cslot], entry.brick_idx,
                 cleared_mask)
             emit_cleared_mask_cmds(entry, cleared_mask, before == cleared_mask, mut out_carves)
-        }
-        let bi: u64 = int.widen(entry.brick_idx)
-        let wx: i32 = (entry.chunk_coord.x << 5i32) + (int.narrow((bi & 7) << 2) : i32) + 2
-        let wy: i32 = (entry.chunk_coord.y << 5i32) + (int.narrow(((bi >> 3) & 7) << 2) : i32) + 2
-        let wz: i32 = (entry.chunk_coord.z << 5i32) + (int.narrow(((bi >> 6) & 7) << 2) : i32) + 2
-        if cluster_count == 0 {
-            cluster_ax = int.truncate(wx)
-            cluster_ay = int.truncate(wy)
-            cluster_az = int.truncate(wz)
-            cluster_hash = 0x811C9DC5u32
-        }
-        let h_mix: u32 = int.truncate(entry.sort_key)
-        cluster_hash = int.wrapping_mul(cluster_hash ^ h_mix, 0x01000193u32)
-        cluster_count += 1
-        if cluster_count == cluster_limit || i + 1 == write_pos {
-            let vel_packed: u16 = int.truncate(cluster_count & 0x3Fu32)
-            let dcmd = DebrisSpawnCmd(
-                cluster_id: cluster_hash,
-                x: cluster_ax,
-                y: cluster_ay,
-                z: cluster_az,
-                vel_packed,
-            )
-            let _ = list.push_within(mut out_debris, dcmd)
-            debris_clusters += 1
-            cluster_count = 0
         }
     }
     list.clear(mut solver.detached)

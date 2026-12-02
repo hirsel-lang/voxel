@@ -142,7 +142,8 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
     }
     let mut solver = voxel.collapse_solver_new(w, 0, 48u16, 32768, 4096, mats)
     let mut out_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(8192)
-    let mut out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(2048)
+    let debris_capacity = voxel.world_chunk_count(w) * voxel.CHUNK_VOXELS
+    let mut out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(debris_capacity)
     let t_notify0 = host.mono_ns(clock)
     for i in 0i32 .. 10i32 {
         let bx = (i % 5) * 32 + 4

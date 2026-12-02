@@ -165,4 +165,5 @@ pub fn hash_debris_cmd_into(mut h: std.sha256.Sha256, cmd: DebrisSpawnCmd) noall
     hash_i16_le(mut h, cmd.y)
     hash_i16_le(mut h, cmd.z)
     hash_u16_le(mut h, cmd.vel_packed)
+    std.sha256.add_byte(mut h, cmd.material_id)
 }
