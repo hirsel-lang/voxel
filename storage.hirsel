@@ -706,3 +706,123 @@ pub fn world_set_voxel(mut w: World, wx: i32, wy: i32, wz: i32, mat: u8) -> bool
         },
     }
 }
+
+// Bits [lo, hi) of a Z-column word, 0 <= lo < hi <= 32.
+fn z_range_mask(lo: u64, hi: u64) -> u32 noalloc {
+    let width: u32 = int.truncate(hi - lo)
+    if width == 32 {
+        return FULL_U32
+    }
+    ((1u32 << width) - 1u32) << (int.truncate(lo) : u32)
+}
+
+// Clamp the world-space half-open span [lo, hi) to chunk origin `base` as local [0, 32) bounds.
+fn local_span(lo: i32, hi: i32, base: i32) -> (u64, u64) noalloc {
+    let a = if lo - base < 0 {
+        0i32
+    } else {
+        lo - base
+    }
+    let b = if hi - base > 32 {
+        32i32
+    } else {
+        hi - base
+    }
+    (int.narrow(a), int.narrow(b))
+}
+
+/// True iff any voxel in the half-open box [min, max) is solid (missing chunks are air).
+/// Resolves each touched chunk once, skips empty 4^3 bricks through the L1 OR pyramid,
+/// and tests the remaining L0 Z-column words under one mask per brick layer.
+pub fn world_box_has_solid(w: World, min: VoxelCoord, max: VoxelCoord) -> bool {
+    if min.x >= max.x || min.y >= max.y || min.z >= max.z {
+        return false
+    }
+    let min_c = voxel_to_chunk(min.x, min.y, min.z)
+    let max_c = voxel_to_chunk(max.x - 1, max.y - 1, max.z - 1)
+    let mut cy_c = min_c.y
+    while cy_c <= max_c.y {
+        let mut cz_c = min_c.z
+        while cz_c <= max_c.z {
+            let mut cx_c = min_c.x
+            while cx_c <= max_c.x {
+                if let Some(slot) = world_chunk_slot(w, ChunkCoord(x: cx_c, y: cy_c, z: cz_c)) {
+                    let (lx0, lx1) = local_span(min.x, max.x, cx_c << 5i32)
+                    let (ly0, ly1) = local_span(min.y, max.y, cy_c << 5i32)
+                    let (lz0, lz1) = local_span(min.z, max.z, cz_c << 5i32)
+                    if chunk_box_has_solid(w.chunks[slot], lx0, ly0, lz0, lx1, ly1, lz1) {
+                        return true
+                    }
+                }
+                cx_c += 1
+            }
+            cz_c += 1
+        }
+        cy_c += 1
+    }
+    false
+}
+
+/// True iff any voxel in the local half-open box [x0, x1) x [y0, y1) x [z0, z1) of `c` is solid
+/// (bounds within 0..=32, box non-empty).
+pub fn chunk_box_has_solid(c: Chunk, x0: u64, y0: u64, z0: u64, x1: u64, y1: u64, z1: u64) ->
+    bool noalloc {
+    if c.homogeneous_mat != HOMO_MIXED {
+        return c.homogeneous_mat != HOMO_AIR
+    }
+    if c.occ_l2 == 0 {
+        return false
+    }
+    for bz in (z0 >> 2) .. (((z1 - 1) >> 2) + 1) {
+        let layer = c.occ_l1[bz]
+        if layer == 0 {
+            continue
+        }
+        let zlo = if (bz << 2) > z0 {
+            bz << 2
+        } else {
+            z0
+        }
+        let zhi = if (bz << 2) + 4 < z1 {
+            (bz << 2) + 4
+        } else {
+            z1
+        }
+        let zmask = z_range_mask(zlo, zhi)
+        for by in (y0 >> 2) .. (((y1 - 1) >> 2) + 1) {
+            for bx in (x0 >> 2) .. (((x1 - 1) >> 2) + 1) {
+                if ((layer >> ((by << 3) | bx)) & 1u64) == 0 {
+                    continue
+                }
+                let ylo = if (by << 2) > y0 {
+                    by << 2
+                } else {
+                    y0
+                }
+                let yhi = if (by << 2) + 4 < y1 {
+                    (by << 2) + 4
+                } else {
+                    y1
+                }
+                let xlo = if (bx << 2) > x0 {
+                    bx << 2
+                } else {
+                    x0
+                }
+                let xhi = if (bx << 2) + 4 < x1 {
+                    (bx << 2) + 4
+                } else {
+                    x1
+                }
+                for y in ylo .. yhi {
+                    for x in xlo .. xhi {
+                        if (c.occ_l0[(y << 5) | x] & zmask) != 0 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

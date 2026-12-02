@@ -11,8 +11,12 @@ pub const WIRE_CODEC_RLE_FLATE: u8 = 1
 
 pub const WIRE_CODEC_RLE_RAW: u8 = 2
 
-pub type WireError: key + send + cross = Truncated | InvalidCodec(u8) | InvalidRun | LengthMismatch(
-    u64) | FlateFailed
+pub type WireError: key + send + cross =
+    Truncated
+    | InvalidCodec(u8)
+    | InvalidRun
+    | LengthMismatch(u64)
+    | FlateFailed
 
 pub type ChunkWireHeader: key + send + cross {
     coord: ChunkCoord,

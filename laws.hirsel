@@ -249,11 +249,18 @@ fn oracle_face_ao(
             0u32
         }
     }
-    let ao0 = corner_ao(u_m, v_m, c00)
-    let ao1 = corner_ao(u_p, v_m, c10)
-    let ao2 = corner_ao(u_p, v_p, c11)
-    let ao3 = corner_ao(u_m, v_p, c01)
-    int.truncate(ao0 | (ao1 << 2u32) | (ao2 << 4u32) | (ao3 << 6u32))
+    let ao0 = oracle_corner_ao(u_m, v_m, c00)
+    let ao1 = oracle_corner_ao(u_p, v_m, c10)
+    let ao2 = oracle_corner_ao(u_p, v_p, c11)
+    let ao3 = oracle_corner_ao(u_m, v_p, c01)
+    ao0 | (ao1 << 2u8) | (ao2 << 4u8) | (ao3 << 6u8)
+}
+
+// Hand-derived corner AO truth table, indexed by side1 | (side2 << 1) | (diagonal << 2):
+// both sides solid -> 0 (fully occluded, diagonal ignored); otherwise 3 minus the solid count.
+fn oracle_corner_ao(side1: u32, side2: u32, diagonal: u32) -> u8 noalloc {
+    let table: Inline[u8, 8] =[3, 2, 2, 0, 2, 1, 1, 0]
+    table[int.widen(side1 | (side2 << 1u32) | (diagonal << 2u32))]
 }
 
 fn verify_mesh_against_oracle(
@@ -758,7 +765,7 @@ fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_
 // across x86_64 Linux and aarch64 Darwin. Computed on x86_64 Linux and written
 // by hand below.
 const V1_EXPECTED_SHA256: String =
-    "1775893110d54f1fc7dd768588a23bbd53b5be2d9eafc2e1308a64cb4eb9c76a"
+    "4a3daae391c4abf8050a6f27e73890d08be4a6e9a156da5b6641cb00276dc57a"
 
 /// V1: Catches any ISA-, backend-, or float-rounding divergence across x86_64/aarch64
 /// and Cranelift/LLVM by hashing a full replay of carves, collapses, DDA rays,
@@ -782,7 +789,7 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
     encode_chunk_rle(w.chunks[0], false, dummy, mut tmp_rle)
     let _ = result.unwrap(decode_chunk_rle_into(tmp_rle, 0, list.len(tmp_rle), false, dummy,
         mut base_c0))
-    let solver = collapse_solver_new(w, 0, 32u16, 16384, 2048, mats)
+    let mut solver = collapse_solver_new(w, 0, 32u16, 16384, 2048, mats)
     let mut q = remesh_queue_new()
     let mut h = std.sha256.start()
     let cmds: Inline[VoxelCarveCmd, 6] =[
@@ -803,15 +810,15 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
         let cz: i32 = int.widen(cmd.z)
         if cmd.op == CMD_SPHERE_CARVE {
             let r: i32 = int.widen(cmd.param)
-            collapse_notify_box_carved(solver, w, cx - r, cy - r, cz - r, cx + r + 1, cy + r + 1,
-                cz + r + 1, mats)
+            collapse_notify_box_carved(mut solver, w, cx - r, cy - r, cz - r, cx + r + 1, cy + r +
+                1, cz + r + 1, mats)
         } else if cmd.op == CMD_BOX_CARVE {
             let dx: i32 = int.widen(cmd.param)
             let dy: i32 = int.widen(cmd.flags & 0xFFu16)
             let dz: i32 = int.widen((cmd.flags >> 8u16) & 0xFFu16)
-            collapse_notify_box_carved(solver, w, cx, cy, cz, cx + dx, cy + dy, cz + dz, mats)
+            collapse_notify_box_carved(mut solver, w, cx, cy, cz, cx + dx, cy + dy, cz + dz, mats)
         } else if cmd.op == CMD_VOXEL_SET {
-            collapse_notify_box_carved(solver, w, cx, cy, cz, cx + 1, cy + 1, cz + 1, mats)
+            collapse_notify_box_carved(mut solver, w, cx, cy, cz, cx + 1, cy + 1, cz + 1, mats)
         }
         remesh_mark_voxel_dirty(mut q, w, cx, cy, cz, Urgent)
     }
@@ -820,7 +827,7 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
     let mut ticks: u32 = 0
     loop {
         ticks += 1
-        let res = collapse_step(solver, mut w, 25000, 16u32, mut out_carves, mut out_debris)
+        let res = collapse_step(mut solver, mut w, 25000, 16u32, mut out_carves, mut out_debris)
         hash_u32_le(mut h, res.detached_components)
         hash_u32_le(mut h, res.cleared_voxels)
         hash_u32_le(mut h, res.debris_clusters)
@@ -1187,25 +1194,26 @@ fn assert_world_matches_ground_bfs(w: World, sx: u64, sy: u64, sz: u64, ground_y
 }
 
 fn run_collapse_to_convergence(
-    solver: CollapseSolver,
+    mut solver: CollapseSolver,
     mut w: World,
-    step_budget: u64,
+    work_budget: u64,
     mut out_carves: List[VoxelCarveCmd],
     mut out_debris: List[DebrisSpawnCmd],
 ) -> u32 {
     let mut ticks: u32 = 0
     loop {
         ticks += 1
-        let res = collapse_step(solver, mut w, step_budget, 16u32, mut out_carves, mut out_debris)
+        let res = collapse_step(mut solver, mut w, work_budget, 16u32, mut out_carves,
+            mut out_debris)
         if res.converged {
             return ticks
         }
-        assert(ticks < 500u32)
+        assert(ticks < 100000u32)
     }
 }
 
 /// A2: Catches split-brick false support, 6-bit face-mask false adjacency, and
-/// `bound steps` suspension corruption by comparing surviving voxels against brute-force ground BFS.
+/// work-budget suspension corruption by comparing surviving voxels against brute-force ground BFS.
 @test
 fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
     let mats = test_materials()
@@ -1225,10 +1233,10 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
             let _ = world_set_voxel(mut w1, 3, y, z, m)
         }
     }
-    let s1 = collapse_solver_new(w1, 0, 60u16, 4096, 512, mats)
+    let mut s1 = collapse_solver_new(w1, 0, 60u16, 4096, 512, mats)
     let _ = carve_box(mut w1, 3, 1, 0, 4, 4, 4)
-    collapse_notify_box_carved(s1, w1, 3, 1, 0, 4, 4, 4, mats)
-    let _ = run_collapse_to_convergence(s1, mut w1, 50000, mut out_carves, mut out_debris)
+    collapse_notify_box_carved(mut s1, w1, 3, 1, 0, 4, 4, 4, mats)
+    let _ = run_collapse_to_convergence(mut s1, mut w1, 50000, mut out_carves, mut out_debris)
     for y in 4i32 .. 12i32 {
         for z in 0i32 .. 4i32 {
             assert(world_is_solid(w1, 0, y, z))
@@ -1255,14 +1263,14 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
         }
         let _ = world_set_voxel(mut w2, 4, y, 3, m)
     }
-    let s2 = collapse_solver_new(w2, 0, 60u16, 4096, 512, mats)
+    let mut s2 = collapse_solver_new(w2, 0, 60u16, 4096, 512, mats)
     let _ = carve_box(mut w2, 4, 1, 3, 5, 7, 4)
-    collapse_notify_box_carved(s2, w2, 4, 1, 3, 5, 7, 4, mats)
-    let _ = run_collapse_to_convergence(s2, mut w2, 50000, mut out_carves, mut out_debris)
+    collapse_notify_box_carved(mut s2, w2, 4, 1, 3, 5, 7, 4, mats)
+    let _ = run_collapse_to_convergence(mut s2, mut w2, 50000, mut out_carves, mut out_debris)
     assert(world_is_solid(w2, 3, 4, 0))
     assert(!world_is_solid(w2, 4, 7, 3))
     assert_world_matches_ground_bfs(w2, 16, 16, 16, 0, mats)
-    // Test 3: Bridged structures severed under tight `bound steps` (forced multi-tick suspension).
+    // Test 3: Bridged structures severed under a tight work budget (forced multi-tick suspension).
     let mut w3 = world_new()
     add_mixed_chunk(mut w3, ChunkCoord(x: 0, y: 0, z: 0))
     build_structure(mut w3, 2, 4, 8, 12, TEST_MAT_METAL)
@@ -1272,17 +1280,17 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
             let _ = world_set_voxel(mut w3, x, 11, z, TEST_MAT_METAL)
         }
     }
-    let s3 = collapse_solver_new(w3, 0, 60u16, 8192, 1024, mats)
+    let mut s3 = collapse_solver_new(w3, 0, 60u16, 8192, 1024, mats)
     let _ = carve_box(mut w3, 2, 1, 4, 10, 4, 12)
-    collapse_notify_box_carved(s3, w3, 2, 1, 4, 10, 4, 12, mats)
-    let _ = run_collapse_to_convergence(s3, mut w3, 2000, mut out_carves, mut out_debris)
+    collapse_notify_box_carved(mut s3, w3, 2, 1, 4, 10, 4, 12, mats)
+    let _ = run_collapse_to_convergence(mut s3, mut w3, 8, mut out_carves, mut out_debris)
     assert(world_is_solid(w3, 2, 10, 4))
     assert_world_matches_ground_bfs(w3, 32, 32, 32, 0, mats)
     let _ = carve_box(mut w3, 12, 10, 5, 14, 13, 11)
-    collapse_notify_box_carved(s3, w3, 12, 10, 5, 14, 13, 11, mats)
+    collapse_notify_box_carved(mut s3, w3, 12, 10, 5, 14, 13, 11, mats)
     list.clear(mut out_carves)
     list.clear(mut out_debris)
-    let ticks = run_collapse_to_convergence(s3, mut w3, 1500, mut out_carves, mut out_debris)
+    let ticks = run_collapse_to_convergence(mut s3, mut w3, 4, mut out_carves, mut out_debris)
     assert(ticks > 1u32)
     assert(list.len(out_debris) > 0)
     assert(!world_is_solid(w3, 2, 10, 4))
@@ -1366,7 +1374,7 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
     let mut mscratch = mesher_scratch_new()
     let mut mout = mesh_output_new(16384)
     let mut air_scratch = air_flood_scratch_new()
-    let solver = collapse_solver_new(w, 0, 32u16, 8192, 1024, mats)
+    let mut solver = collapse_solver_new(w, 0, 32u16, 8192, 1024, mats)
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(2048)
     let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(512)
     let dummy = chunk_air()
@@ -1390,8 +1398,13 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
         let hb = dda_raycast_ballistic(w, ray)
         let hv = dda_raycast_visibility(w, ray)
         assert(hb.hit == hv.hit)
-        collapse_notify_box_carved(solver, w, 7, 0, 7, 14, 6, 14, mats)
-        let _ = collapse_step(solver, mut w, 10000, 16u32, mut out_carves, mut out_debris)
+        collapse_notify_box_carved(mut solver, w, 7, 0, 7, 14, 6, 14, mats)
+        let _ = collapse_step(mut solver, mut w, 10000, 16u32, mut out_carves, mut out_debris)
+        let filled = world_fill_box(mut w, VoxelCoord(x: 3, y: 1, z: 3), VoxelCoord(x: 9, y: 7,
+            z: 9), TEST_MAT_STONE)
+        assert(filled > 0u64)
+        assert(world_box_has_solid(w, VoxelCoord(x: 0, y: 0, z: 0), VoxelCoord(x: 32, y: 32,
+            z: 32)))
         let _ = update_chunk_air_vis(mut w.chunks[0], mut air_scratch)
         let _ = probe_reverb_fp(w, 10 * FP_ONE, 6 * FP_ONE, 10 * FP_ONE, 32u64 * 65536u64, 16u32)
         let _ = probe_occlusion_fp(w, 2 * FP_ONE, 5 * FP_ONE, 8 * FP_ONE, 20 * FP_ONE, 5 * FP_ONE,
@@ -1510,4 +1523,201 @@ fn v6_wire_rle_flate_delta_roundtrip() -> Result[(), ()] {
     }
     assert(dec_homo.and_l2 == 0xFFu8 && dec_homo.occ_l2 == 0xFFu8 && dec_homo.solid_sides == 0x3Fu8)
     Ok(())
+}
+
+// ============================================================================
+// LAW F1: Bulk box fill equals the per-voxel edit loop
+// ============================================================================
+// Uniform integer in [lo, hi) from the law PRNG.
+fn rand_in(mut rng: u64, lo: i32, hi: i32) -> i32 noalloc {
+    let span: u64 = int.narrow(hi - lo)
+    let r: i32 = int.narrow(prng_next(mut rng) % span)
+    lo + r
+}
+
+// Air one time in three, otherwise one of the six test materials.
+fn rand_material(mut rng: u64) -> u8 noalloc {
+    let r = prng_next(mut rng) % 9u64
+    if r < 3u64 {
+        MAT_AIR
+    } else {
+        int.truncate(r - 2u64)
+    }
+}
+
+// Mixed scene: homogeneous solid (two materials), homogeneous air, empty mixed and missing
+// chunks, plus random voxels written one at a time.
+fn f1_scene(mut w: World, seed: u64) {
+    add_solid_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0), TEST_MAT_STONE)
+    add_solid_chunk(mut w, ChunkCoord(x: -1, y: 0, z: 0), TEST_MAT_METAL)
+    add_air_chunk(mut w, ChunkCoord(x: 1, y: 0, z: 0))
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 1, z: 0))
+    let mut rng = seed
+    for _ in 0u64 .. 400u64 {
+        let x = rand_in(mut rng, -32, 64)
+        let y = rand_in(mut rng, 0, 64)
+        let z = rand_in(mut rng, -32, 32)
+        let m = rand_material(mut rng)
+        let _ = world_set_voxel(mut w, x, y, z, m)
+    }
+}
+
+fn assert_worlds_equal(fast: World, oracle: World) {
+    assert(world_chunk_count(fast) == world_chunk_count(oracle))
+    for slot in 0u64 .. world_chunk_count(oracle) {
+        let coord = oracle.coords[slot]
+        let fast_slot = match world_chunk_slot(fast, coord) {
+            Some(s) => s,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        let a = fast.chunks[fast_slot]
+        let b = oracle.chunks[slot]
+        assert(a.homogeneous_mat == b.homogeneous_mat)
+        assert(a.occ_l0 == b.occ_l0)
+        assert(a.materials == b.materials)
+        assert(a.occ_l1 == b.occ_l1)
+        assert(a.and_l1 == b.and_l1)
+        assert(a.occ_l2 == b.occ_l2)
+        assert(a.and_l2 == b.and_l2)
+        assert(a.solid_sides == b.solid_sides)
+    }
+}
+
+/// F1: Catches a bulk fill that misses or overruns a box edge, skips a chunk or brick the box
+/// crosses, leaves a stale L1/L2 OR/AND bit or solid side, creates a chunk for an air fill, or
+/// rewrites a homogeneous chunk that already holds the material. Oracle: the per-voxel
+/// `world_set_voxel` loop over the same box, applied to an identically built world.
+@test
+fn f1_fill_box_matches_per_voxel_loop() -> Result[(), ()] {
+    let mut fast = world_new()
+    let mut oracle = world_new()
+    f1_scene(mut fast, 0x5EED0F11u64)
+    f1_scene(mut oracle, 0x5EED0F11u64)
+    assert_worlds_equal(fast, oracle)
+    let mut rng: u64 = 0xF111B0C5u64
+    for i in 0u64 .. 60u64 {
+        let x0 = rand_in(mut rng, -40, 72)
+        let y0 = rand_in(mut rng, -8, 72)
+        let z0 = rand_in(mut rng, -40, 40)
+        // Every eighth box is a whole aligned chunk; the rest span up to 40 voxels per axis.
+        let (min, max) = if i % 8u64 == 0u64 {
+            let cx = x0 >> 5i32
+            let cy = y0 >> 5i32
+            let cz = z0 >> 5i32
+            (VoxelCoord(x: cx << 5i32, y: cy << 5i32, z: cz << 5i32), VoxelCoord(x: (cx << 5i32) +
+                32, y: (cy << 5i32) + 32, z: (cz << 5i32) + 32))
+        } else {
+            (VoxelCoord(x: x0, y: y0, z: z0), VoxelCoord(x: x0 + rand_in(mut rng, 1, 41), y: y0 +
+                rand_in(mut rng, 1, 41), z: z0 + rand_in(mut rng, 1, 41)))
+        }
+        let m = rand_material(mut rng)
+        let changed = world_fill_box(mut fast, min, max, m)
+        let mut expected: u64 = 0
+        let mut y = min.y
+        while y < max.y {
+            let mut z = min.z
+            while z < max.z {
+                let mut x = min.x
+                while x < max.x {
+                    if world_set_voxel(mut oracle, x, y, z, m) {
+                        expected += 1
+                    }
+                    x += 1
+                }
+                z += 1
+            }
+            y += 1
+        }
+        assert(changed == expected)
+        assert_worlds_equal(fast, oracle)
+    }
+    assert(world_fill_box(mut fast, VoxelCoord(x: 4, y: 4, z: 4), VoxelCoord(x: 4, y: 9, z: 9),
+        TEST_MAT_STONE) == 0u64)
+    assert_worlds_equal(fast, oracle)
+    Ok(())
+}
+
+// ============================================================================
+// LAW B1: Bulk box solid query equals a per-voxel scan
+// ============================================================================
+fn oracle_box_has_solid(w: World, min: VoxelCoord, max: VoxelCoord) -> bool {
+    let mut y = min.y
+    while y < max.y {
+        let mut z = min.z
+        while z < max.z {
+            let mut x = min.x
+            while x < max.x {
+                if world_is_solid(w, x, y, z) {
+                    return true
+                }
+                x += 1
+            }
+            z += 1
+        }
+        y += 1
+    }
+    false
+}
+
+/// B1: Catches an off-by-one box edge, a chunk-border or brick-border voxel the bulk query
+/// skips, a brick wrongly skipped through the OR pyramid, a homogeneous chunk misread, or an
+/// empty box reported solid. Oracle: OR of `world_is_solid` over every voxel in the box.
+@test
+fn b1_box_has_solid_matches_voxel_scan() -> Result[(), ()] {
+    let mut w = world_new()
+    add_solid_chunk(mut w, ChunkCoord(x: 1, y: 0, z: 0), TEST_MAT_STONE)
+    add_air_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 1))
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 1, z: 0))
+    let mut rng: u64 = 0xB0C5B0C5u64
+    let mut points: List[VoxelCoord] = list.new()
+    for _ in 0u64 .. 48u64 {
+        let p = VoxelCoord(x: rand_in(mut rng, -32, 32), y: rand_in(mut rng, 0, 32), z: rand_in(
+            mut rng, -32, 32))
+        let _ = world_set_voxel(mut w, p.x, p.y, p.z, TEST_MAT_METAL)
+        list.push(mut points, p)
+    }
+    let mut trues: u64 = 0
+    let mut falses: u64 = 0
+    for i in 0u64 .. 900u64 {
+        let kind = i % 3u64
+        let p = points[prng_next(mut rng) % list.len(points)]
+        let (min, max) = if kind == 0u64 {
+            // Anywhere, including empty and inverted boxes.
+            let x0 = rand_in(mut rng, -40, 72)
+            let y0 = rand_in(mut rng, -8, 40)
+            let z0 = rand_in(mut rng, -40, 40)
+            (VoxelCoord(x: x0, y: y0, z: z0), VoxelCoord(x: x0 + rand_in(mut rng, -2, 12), y: y0 +
+                rand_in(mut rng, -2, 12), z: z0 + rand_in(mut rng, -2, 12)))
+        } else if kind == 1u64 {
+            // Edges within one voxel of a known solid voxel, on either side.
+            (VoxelCoord(x: p.x + rand_in(mut rng, -3, 2), y: p.y + rand_in(mut rng, -3, 2), z: p.z +
+                rand_in(mut rng, -3, 2)), VoxelCoord(x: p.x + rand_in(mut rng, 0, 4), y: p.y +
+                rand_in(mut rng, 0, 4), z: p.z + rand_in(mut rng, 0, 4)))
+        } else {
+            // A single voxel at or next to a known solid voxel.
+            let q = VoxelCoord(x: p.x + rand_in(mut rng, -1, 2), y: p.y + rand_in(mut rng, -1, 2),
+                z: p.z + rand_in(mut rng, -1, 2))
+            (q, VoxelCoord(x: q.x + 1, y: q.y + 1, z: q.z + 1))
+        }
+        let expected = oracle_box_has_solid(w, min, max)
+        assert(world_box_has_solid(w, min, max) == expected)
+        if expected {
+            trues += 1
+        } else {
+            falses += 1
+        }
+    }
+    // The generator must exercise both answers often enough to mean something.
+    assert(trues >= 40u64 && falses >= 40u64)
+    Ok(())
+}
+
+// A value holding a solver is `send` only if `CollapseSolver` is; `hirsel check` refuses this
+// declaration otherwise.
+type SendableSolverHolder: send {
+    solver: CollapseSolver,
+    world: World,
 }

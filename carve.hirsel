@@ -346,6 +346,100 @@ pub fn carve_box(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: 
     removed
 }
 
+/// Fill the local half-open box [x0, x1) x [y0, y1) x [z0, z1) (bounds within 0..=32, box
+/// non-empty) of an already-materialized chunk with `mat` (MAT_AIR clears). Writes L0 and
+/// materials column by column, then updates the touched bricks' mips and the solid sides once.
+/// Returns the number of voxels whose material changed. Zero allocations.
+pub fn fill_box_chunk(mut c: Chunk, x0: u64, y0: u64, z0: u64, x1: u64, y1: u64, z1: u64,
+    mat: u8) -> u64 noalloc {
+    let z_mask = z_range_mask(z0, z1)
+    let solid = mat != MAT_AIR
+    let mut changed: u64 = 0
+    for y in y0 .. y1 {
+        for x in x0 .. x1 {
+            let col = col_index(x, y)
+            if solid {
+                c.occ_l0[col] = c.occ_l0[col] | z_mask
+            } else {
+                c.occ_l0[col] = c.occ_l0[col] & ~z_mask
+            }
+            let base = mat_index(x, y, 0)
+            for z in z0 .. z1 {
+                if c.materials[base | z] != mat {
+                    c.materials[base | z] = mat
+                    changed += 1
+                }
+            }
+        }
+    }
+    if changed > 0 {
+        for bz in (z0 >> 2) .. (((z1 - 1) >> 2) + 1) {
+            for by in (y0 >> 2) .. (((y1 - 1) >> 2) + 1) {
+                for bx in (x0 >> 2) .. (((x1 - 1) >> 2) + 1) {
+                    update_brick_mips(mut c, bx, by, bz)
+                }
+            }
+        }
+        if x0 == 0 || x1 == 32 || y0 == 0 || y1 == 32 || z0 == 0 || z1 == 32 {
+            recompute_solid_sides(mut c)
+        }
+        c.rev = int.wrapping_add(c.rev, 1)
+    }
+    changed
+}
+
+/// Fill the half-open box [min, max) in World coordinates with `mat` (MAT_AIR clears), the
+/// filling counterpart of `carve_box`. Creates missing chunks only for a solid fill, leaves a
+/// homogeneous chunk that already holds `mat` untouched, and recomputes each touched chunk's
+/// mips and solid sides once. Returns the number of voxels whose material changed.
+pub fn world_fill_box(mut w: World, min: VoxelCoord, max: VoxelCoord, mat: u8) -> u64 {
+    if min.x >= max.x || min.y >= max.y || min.z >= max.z {
+        return 0
+    }
+    let min_c = voxel_to_chunk(min.x, min.y, min.z)
+    let max_c = voxel_to_chunk(max.x - 1, max.y - 1, max.z - 1)
+    let mut changed: u64 = 0
+    let mut cy_c = min_c.y
+    while cy_c <= max_c.y {
+        let mut cz_c = min_c.z
+        while cz_c <= max_c.z {
+            let mut cx_c = min_c.x
+            while cx_c <= max_c.x {
+                let coord = ChunkCoord(x: cx_c, y: cy_c, z: cz_c)
+                let slot_opt: Option[u64] = match world_chunk_slot(w, coord) {
+                    Some(slot) => {
+                        let homo = w.chunks[slot].homogeneous_mat
+                        if homo == HOMO_MIXED {
+                            Some(slot)
+                        } else if (homo == HOMO_AIR && mat == MAT_AIR) || homo == mat {
+                            None
+                        } else {
+                            chunk_materialize(mut w.chunks[slot])
+                            Some(slot)
+                        }
+                    },
+                    None => if mat == MAT_AIR {
+                        None
+                    } else {
+                        let empty = chunk_mixed_empty()
+                        Some(world_set_chunk(mut w, coord, take empty))
+                    },
+                }
+                if let Some(slot) = slot_opt {
+                    let (lx0, lx1) = local_span(min.x, max.x, cx_c << 5i32)
+                    let (ly0, ly1) = local_span(min.y, max.y, cy_c << 5i32)
+                    let (lz0, lz1) = local_span(min.z, max.z, cz_c << 5i32)
+                    changed += fill_box_chunk(mut w.chunks[slot], lx0, ly0, lz0, lx1, ly1, lz1, mat)
+                }
+                cx_c += 1
+            }
+            cz_c += 1
+        }
+        cy_c += 1
+    }
+    changed
+}
+
 /// Apply one deterministic 12-byte VoxelCarveCmd to the World.
 /// Returns the count of voxels changed.
 pub fn apply_carve_cmd(mut w: World, cmd: VoxelCarveCmd) -> u32 {

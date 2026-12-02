@@ -1,8 +1,8 @@
 // A2 Structural collapse: bounded-depth Even-Shiloach (1981) brick support tree.
 // Nodes are exact `(brick, component)` pairs extracted via 64-bit intra-brick bit-flood.
 // Two adjacent brick components connect iff their 16-bit face patterns intersect (`fa & fb != 0`).
-// Runs inside `bound steps` via a task-local Cell so every machine suspends at the exact
-// same step and resumes identically without heap allocation under `bound bytes 0`.
+// `collapse_step` spends a caller-chosen work budget counted by the solver itself, so every
+// machine suspends at the same point and resumes from plain owned state with no heap allocation.
 pub const UNREACHABLE_LEVEL: u16 = 0xFFFF
 
 pub const NO_NODE: u32 = 0xFFFFFFFF
@@ -45,13 +45,15 @@ pub type SupportNode: key + send + cross {
 /// Result of one budgeted `collapse_step` tick.
 pub type CollapseTickResult: key + send + cross {
     converged: bool,
-    suspended_out_of_time: bool,
+    suspended: bool,
     detached_components: u32,
     cleared_voxels: u32,
     debris_clusters: u32,
 }
 
-type CollapseInner {
+/// Preallocated Even-Shiloach structural integrity solver. It owns all of its state, so a
+/// value holding it is `send`; `collapse_step` resumes a suspended maintenance pass exactly.
+pub opaque type CollapseSolver: send {
     ground_y: i32,
     max_depth: u16,
     nodes: List[SupportNode],
@@ -74,13 +76,6 @@ type CollapseInner {
     notify_node: u32,
     notify_dir: u8,
     next_seq: u16,
-}
-
-/// Preallocated Even-Shiloach structural integrity solver.
-/// Wraps its state in a task-local Cell so `bound steps` suspends deterministically
-/// while preserving progress and admitting ZERO heap bytes under `bound bytes 0`.
-pub opaque type CollapseSolver {
-    state: Cell[CollapseInner],
 }
 
 /// 64-bit intra-brick 6-connected bit-flood starting from `seed` within `solid`.
@@ -199,7 +194,7 @@ fn component_span_and_grounded(
     (grounded, eff_span)
 }
 
-fn alloc_node_within(mut s: CollapseInner, node: SupportNode) -> u32 noalloc {
+fn alloc_node_within(mut s: CollapseSolver, node: SupportNode) -> u32 noalloc {
     if let Some(id) = list.pop(mut s.free_nodes) {
         let idx: u64 = int.widen(id)
         s.nodes[idx] = node
@@ -220,7 +215,7 @@ fn alloc_node_within(mut s: CollapseInner, node: SupportNode) -> u32 noalloc {
     id
 }
 
-fn free_node_within(mut s: CollapseInner, id: u32) noalloc {
+fn free_node_within(mut s: CollapseSolver, id: u32) noalloc {
     let idx: u64 = int.widen(id)
     s.nodes[idx].alive = false
     s.nodes[idx].parent_node = NO_NODE
@@ -231,7 +226,7 @@ fn free_node_within(mut s: CollapseInner, id: u32) noalloc {
     let _ = list.push_within(mut s.free_nodes, id)
 }
 
-fn bucket_push(mut s: CollapseInner, lvl: u64, node_id: u32) noalloc {
+fn bucket_push(mut s: CollapseSolver, lvl: u64, node_id: u32) noalloc {
     if lvl > MAX_COLLAPSE_DEPTH {
         return
     }
@@ -253,14 +248,14 @@ fn bucket_push(mut s: CollapseInner, lvl: u64, node_id: u32) noalloc {
     }
 }
 
-fn bucket_peek(s: CollapseInner, lvl: u64) -> u32 noalloc {
+fn bucket_peek(s: CollapseSolver, lvl: u64) -> u32 noalloc {
     if s.bucket_len[lvl] == 0 {
         return NO_NODE
     }
     s.bucket_buf[lvl * s.bucket_cap + s.bucket_head[lvl]]
 }
 
-fn bucket_pop(mut s: CollapseInner, lvl: u64) -> u32 noalloc {
+fn bucket_pop(mut s: CollapseSolver, lvl: u64) -> u32 noalloc {
     if s.bucket_len[lvl] == 0 {
         return NO_NODE
     }
@@ -277,7 +272,7 @@ fn bucket_pop(mut s: CollapseInner, lvl: u64) -> u32 noalloc {
     id
 }
 
-fn mark_detached(mut s: CollapseInner, node_id: u32) noalloc {
+fn mark_detached(mut s: CollapseSolver, node_id: u32) noalloc {
     let idx: u64 = int.widen(node_id)
     if s.in_detached[idx] == 0 {
         s.in_detached[idx] = 1
@@ -379,7 +374,7 @@ fn build_chunk_neighbors(w: World) -> List[Inline[u32, 6]] {
     take out
 }
 
-fn collapse_rebuild_initial_tree(mut s: CollapseInner, w: World, mats: MaterialTable) {
+fn collapse_rebuild_initial_tree(mut s: CollapseSolver, w: World, mats: MaterialTable) {
     let n_chunks = world_chunk_count(w)
     for slot in 0u64 .. n_chunks {
         let c = w.chunks[slot]
@@ -524,7 +519,7 @@ pub fn collapse_solver_new(
     let mut bucket_buf: List[u32] = list.with_capacity(total_bucket_elems)
     list.fill(mut bucket_buf, total_bucket_elems, NO_NODE)
     let chunk_neighbors = build_chunk_neighbors(w)
-    let mut inner = CollapseInner(
+    let mut solver = CollapseSolver(
         ground_y,
         max_depth: eff_depth,
         nodes: take nodes,
@@ -547,8 +542,8 @@ pub fn collapse_solver_new(
         notify_dir: 0,
         next_seq: 0,
     )
-    collapse_rebuild_initial_tree(mut inner, w, mats)
-    CollapseSolver(state: cell.new(take inner))
+    collapse_rebuild_initial_tree(mut solver, w, mats)
+    solver
 }
 
 type NotifyArgs {
@@ -565,7 +560,7 @@ type NotifyArgs {
     comp_span: Inline[u16, 32],
 }
 
-fn notify_brick_inner(mut s: CollapseInner, take a: NotifyArgs) -> bool noalloc {
+fn notify_brick_inner(mut s: CollapseSolver, a: NotifyArgs) -> bool noalloc {
     let bi: u16 = int.truncate(brick_index(a.bx, a.by, a.bz))
     let h_idx = brick_head_index(a.slot, bi)
     if h_idx >= list.len(s.brick_heads) {
@@ -680,14 +675,10 @@ fn notify_brick_inner(mut s: CollapseInner, take a: NotifyArgs) -> bool noalloc 
     true
 }
 
-fn read_solver_meta(mut s: CollapseInner, take _u: ()) -> (i32, u16) noalloc {
-    (s.ground_y, s.max_depth)
-}
-
 /// Notify the Even-Shiloach tree that brick `(bx, by, bz)` in chunk `coord` was modified by a carve.
 /// Includes the <50 ns intra-brick fast path. Runs with ZERO heap allocations under `bound bytes 0`.
 pub fn collapse_notify_brick_carved(
-    solver: CollapseSolver,
+    mut solver: CollapseSolver,
     w: World,
     coord: ChunkCoord,
     bx: u64,
@@ -698,7 +689,8 @@ pub fn collapse_notify_brick_carved(
     let Some(slot_u) = world_chunk_slot(w, coord) else {
         return false
     }
-    let (ground_y, max_depth) = cell.with(solver.state, (), read_solver_meta)
+    let ground_y = solver.ground_y
+    let max_depth = solver.max_depth
     let c = w.chunks[slot_u]
     let new_bits = chunk_brick_bits(c, bx, by, bz)
     let mut comp_bits: Inline[u64, 32] =[0; 32]
@@ -732,12 +724,12 @@ pub fn collapse_notify_brick_carved(
         comp_grounded,
         comp_span,
     )
-    cell.with(solver.state, take args, notify_brick_inner)
+    notify_brick_inner(mut solver, args)
 }
 
 /// Notify all bricks overlapping a carved bounding box `[x0..x1) x [y0..y1) x [z0..z1)`.
 pub fn collapse_notify_box_carved(
-    solver: CollapseSolver,
+    mut solver: CollapseSolver,
     w: World,
     x0: i32,
     y0: i32,
@@ -766,7 +758,7 @@ pub fn collapse_notify_box_carved(
                 let lbx: u64 = int.widen((int.truncate(gbx) : u32) & 7u32)
                 let lby: u64 = int.widen((int.truncate(gby) : u32) & 7u32)
                 let lbz: u64 = int.widen((int.truncate(gbz) : u32) & 7u32)
-                let _ = collapse_notify_brick_carved(solver, w, coord, lbx, lby, lbz, mats)
+                let _ = collapse_notify_brick_carved(mut solver, w, coord, lbx, lby, lbz, mats)
                 gbx += 1
             }
             gbz += 1
@@ -775,14 +767,22 @@ pub fn collapse_notify_box_carved(
     }
 }
 
-// Even-Shiloach resumable inner loop executed inside `bound steps` via `cell.with`.
-fn es_maintain_loop_cell(mut s: CollapseInner, take _u: ()) noalloc {
+// Even-Shiloach resumable maintenance loop. Each bucket decision and each notified face
+// direction spends one unit of `budget`; every state change between units is complete, so
+// returning on an exhausted budget leaves a state the next call resumes exactly.
+// Returns true when no level bucket holds work.
+fn es_maintain(mut s: CollapseSolver, budget: u64) -> bool noalloc {
     let max_d_u: u64 = int.widen(s.max_depth)
+    let mut left = budget
     loop {
         if s.phase == PHASE_NOTIFY {
             let v = s.notify_node
             let vnode = s.nodes[int.widen(v)]
             while s.notify_dir < 6u8 {
+                if left == 0 {
+                    return false
+                }
+                left -= 1
                 let d = s.notify_dir
                 let d_u: u64 = int.widen(d)
                 if vnode.faces[d_u] != 0 {
@@ -817,9 +817,12 @@ fn es_maintain_loop_cell(mut s: CollapseInner, take _u: ()) noalloc {
             s.cur_level += 1
         }
         if s.cur_level > max_d_u {
-            return
+            return true
         }
-        // Peek node `v` (do not pop until decision is ready so OutOfTime is restart-safe).
+        if left == 0 {
+            return false
+        }
+        left -= 1
         let v = bucket_peek(s, s.cur_level)
         if v == NO_NODE {
             continue
@@ -957,7 +960,7 @@ fn clear_component_voxels(mut c: Chunk, brick_idx: u16, comp_bits: u64) -> u32 n
     cleared
 }
 
-fn unlink_brick_node(mut s: CollapseInner, node_id: u32) noalloc {
+fn unlink_brick_node(mut s: CollapseSolver, node_id: u32) noalloc {
     let n = s.nodes[int.widen(node_id)]
     let h_idx = brick_head_index(n.chunk_slot, n.brick_idx)
     let mut cur = s.brick_heads[h_idx]
@@ -1010,7 +1013,7 @@ type DetachedEntry: key + send + cross {
     seq: u16,
 }
 
-fn prepare_detached_count(mut s: CollapseInner, take _u: ()) -> u64 {
+fn prepare_detached_count(mut s: CollapseSolver) -> u64 {
     list.clear(mut s.sort_keys)
     let mut write_pos: u64 = 0
     for i in 0u64 .. list.len(s.detached) {
@@ -1031,7 +1034,7 @@ fn prepare_detached_count(mut s: CollapseInner, take _u: ()) -> u64 {
     write_pos
 }
 
-fn pop_detached_entry(mut s: CollapseInner, take idx: u64) -> DetachedEntry noalloc {
+fn pop_detached_entry(mut s: CollapseSolver, idx: u64) -> DetachedEntry noalloc {
     let nid = s.detached[idx]
     let n = s.nodes[int.widen(nid)]
     let sk = s.sort_keys[idx]
@@ -1049,44 +1052,34 @@ fn pop_detached_entry(mut s: CollapseInner, take idx: u64) -> DetachedEntry noal
     )
 }
 
-fn clear_detached_list(mut s: CollapseInner, take _u: ()) {
-    list.clear(mut s.detached)
-}
-
-/// Run one deterministic Even-Shiloach maintenance tick bounded by `step_budget` Hirsel steps.
+/// Run one deterministic Even-Shiloach maintenance tick that spends at most `work_budget` units
+/// (one per bucket decision or notified face direction) and resumes where the last tick stopped.
 /// When converged, clears all truly unsupported `(brick, component)` voxels from `World`
 /// and emits deterministic 12-byte `VoxelCarveCmd` and `DebrisSpawnCmd` (grouped by up to
 /// `max_cluster_bricks` components per debris cluster) into caller-preallocated buffers.
 /// Runs with ZERO heap allocations under `bound bytes 0`!
 pub fn collapse_step(
-    solver: CollapseSolver,
+    mut solver: CollapseSolver,
     mut w: World,
-    step_budget: u64,
+    work_budget: u64,
     max_cluster_bricks: u32,
     mut out_carves: List[VoxelCarveCmd],
     mut out_debris: List[DebrisSpawnCmd],
 ) -> CollapseTickResult {
-    let run_res = bound steps step_budget {
-        cell.with(solver.state, (), es_maintain_loop_cell)
-    }
-    let suspended = match run_res {
-        Ok(()) => false,
-        Error(_) => true,
-    }
-    if suspended {
+    if !es_maintain(mut solver, work_budget) {
         return CollapseTickResult(
             converged: false,
-            suspended_out_of_time: true,
+            suspended: true,
             detached_components: 0,
             cleared_voxels: 0,
             debris_clusters: 0,
         )
     }
-    let write_pos = cell.with(solver.state, (), prepare_detached_count)
+    let write_pos = prepare_detached_count(mut solver)
     if write_pos == 0 {
         return CollapseTickResult(
             converged: true,
-            suspended_out_of_time: false,
+            suspended: false,
             detached_components: 0,
             cleared_voxels: 0,
             debris_clusters: 0,
@@ -1105,7 +1098,7 @@ pub fn collapse_step(
     let mut cluster_ay: i16 = 0
     let mut cluster_az: i16 = 0
     for i in 0u64 .. write_pos {
-        let entry = cell.with(solver.state, i, pop_detached_entry)
+        let entry = pop_detached_entry(mut solver, i)
         let cslot: u64 = int.widen(entry.chunk_slot)
         if w.chunks[cslot].homogeneous_mat == HOMO_MIXED {
             cleared_voxels += clear_component_voxels(mut w.chunks[cslot], entry.brick_idx,
@@ -1146,10 +1139,10 @@ pub fn collapse_step(
             cluster_count = 0
         }
     }
-    cell.with(solver.state, (), clear_detached_list)
+    list.clear(mut solver.detached)
     CollapseTickResult(
         converged: true,
-        suspended_out_of_time: false,
+        suspended: false,
         detached_components: int.truncate(write_pos),
         cleared_voxels,
         debris_clusters,

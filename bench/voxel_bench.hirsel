@@ -140,7 +140,7 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
         let bz = (i / 5) * 32 + 4
         build_v5_structure(mut w, bx, bz)
     }
-    let solver = voxel.collapse_solver_new(w, 0, 48u16, 32768, 4096, mats)
+    let mut solver = voxel.collapse_solver_new(w, 0, 48u16, 32768, 4096, mats)
     let mut out_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(8192)
     let mut out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(2048)
     let t_notify0 = host.mono_ns(clock)
@@ -148,7 +148,7 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
         let bx = (i % 5) * 32 + 4
         let bz = (i / 5) * 32 + 4
         let _ = voxel.carve_box(mut w, bx, 1, bz, bx + 14, 4, bz + 14)
-        voxel.collapse_notify_box_carved(solver, w, bx, 1, bz, bx + 14, 4, bz + 14, mats)
+        voxel.collapse_notify_box_carved(mut solver, w, bx, 1, bz, bx + 14, 4, bz + 14, mats)
     }
     let t_notify1 = host.mono_ns(clock)
     let mut tick_times: List[u64] = list.new()
@@ -158,7 +158,8 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
     loop {
         ticks += 1
         let t0 = host.mono_ns(clock)
-        let res = voxel.collapse_step(solver, mut w, 400000, 16u32, mut out_carves, mut out_debris)
+        let res = voxel.collapse_step(mut solver, mut w, 400000, 16u32, mut out_carves,
+            mut out_debris)
         let t1 = host.mono_ns(clock)
         list.push(mut tick_times, t1 - t0)
         total_cleared += res.cleared_voxels
