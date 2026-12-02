@@ -302,8 +302,8 @@ fn pad_bit(pad_occ: List[u64], px: u64, py: u64, pz: u64) -> u32 noalloc {
     int.truncate((pad_occ[py * PAD_STRIDE + px] >> shift) & 1u64)
 }
 
-// Compute 4x2-bit baked AO for a face at local (x, y, z) facing `dir`.
-// Tangent axes (U, V) per face:
+// Compute 4x2-bit baked AO for a face at local (x, y, z) facing `dir`, in Quad8 corner order.
+// World tangent axes (U, V) per face:
 //   0:+Y, 1:-Y -> U = +X, V = +Z
 //   2:+X, 3:-X -> U = +Z, V = +Y
 //   4:+Z, 5:-Z -> U = +X, V = +Y
@@ -363,11 +363,20 @@ fn compute_face_ao(pad_occ: List[u64], x: u64, y: u64, z: u64, dir: u8) -> u8 no
         c11 = pad_bit(pad_occ, ax + 1, ay + 1, az)
         c01 = pad_bit(pad_occ, ax - 1, ay + 1, az)
     }
-    let ao0 = corner_ao(u_m, v_m, c00)
-    let ao1 = corner_ao(u_p, v_m, c10)
-    let ao2 = corner_ao(u_p, v_p, c11)
-    let ao3 = corner_ao(u_m, v_p, c01)
-    int.truncate(ao0 | (ao1 << 2u32) | (ao2 << 4u32) | (ao3 << 6u32))
+    // AO at the world-frame tangent corners (-U, -V), (+U, -V), (+U, +V), (-U, +V).
+    let a00 = corner_ao(u_m, v_m, c00)
+    let a10 = corner_ao(u_p, v_m, c10)
+    let a11 = corner_ao(u_p, v_p, c11)
+    let a01 = corner_ao(u_m, v_p, c01)
+    // Quad8 corner c sits at local (u, v) = (w if c in {1, 2}, h if c in {2, 3}), and the Quad8
+    // corner table mirrors v on -Y and u on -X and -Z, so those faces store mirrored corners.
+    if dir == FACE_NY {
+        int.truncate(a01 | (a11 << 2u32) | (a10 << 4u32) | (a00 << 6u32))
+    } else if dir == FACE_NX || dir == FACE_NZ {
+        int.truncate(a10 | (a00 << 2u32) | (a01 << 4u32) | (a11 << 6u32))
+    } else {
+        int.truncate(a00 | (a10 << 2u32) | (a11 << 4u32) | (a01 << 6u32))
+    }
 }
 
 fn write_u32_le_within(mut out: Bytes, word: u32) -> bool noalloc {
