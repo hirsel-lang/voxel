@@ -17,9 +17,9 @@ Deterministic, zero-allocation destructible `32³` voxel engine in pure Hirsel.
 
 ## Servicing structural collapse
 
-`collapse_step` can suspend while maintaining support or while finalizing detached components. Both phases report `suspended = true`. During support maintenance, carve notifications are legal. During finalization, finish the active pass before changing terrain occupancy or materials or calling `collapse_notify_brick_carved` or `collapse_notify_box_carved`. Finalization can suspend before it produces output, so an empty call also leaves the phase ambiguous.
+Call `collapse_edit_status(solver)` before changing terrain occupancy or materials and notifying the solver. `EditsAllowed` covers an idle solver and suspended support maintenance. `Finalizing` covers all detached-component processing, including calls with no output. Hold edits and notifications until finalization converges. Both phases can report `CollapseTickResult.suspended = true`.
 
-When driving the solver through `CollapseTickResult`, defer terrain edits and notifications on any suspension until a call reports `converged = true`. Keep the same world and cluster limit while resuming, and drain each call's carve and debris outputs in order. If `output_full` is true, the next component is untouched. Resume with enough space for its whole output.
+Keep the same world and cluster limit while resuming finalization and drain each call's carve and debris outputs in order. If `output_full` is true, the next component is untouched. Resume with enough space for its whole output.
 
 `DebrisSpawnCmd.cluster_id` is a deterministic 32-bit hash of a group of ordered detached components. All debris commands in that group share the hash, including across calls. Distinct groups can share the same hash within one pass. Use the hash as a repeatable label. Use ordered occurrences for identity, deduplication, or spawn accounting. A change in the hash alone cannot recover exact group boundaries. `CollapseTickResult.debris_clusters` counts group occurrences on the call that emits their first debris command, so sum it across calls for a pass total.
 

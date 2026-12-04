@@ -49,6 +49,18 @@ type Finalization: send {
     cluster_emitted: bool,
 }
 
+/// Whether the caller can edit terrain and notify the solver.
+pub type CollapseEditStatus: key + send + cross = EditsAllowed | Finalizing
+
+/// Query before changing terrain occupancy or materials, even if the last step emitted nothing.
+pub fn collapse_edit_status(solver: CollapseSolver) -> CollapseEditStatus noalloc {
+    if solver.phase < PHASE_FILTER {
+        EditsAllowed
+    } else {
+        Finalizing
+    }
+}
+
 /// One `(brick, component)` node in the Even-Shiloach support tree.
 pub type SupportNode: key + send + cross {
     chunk_slot: u32,
@@ -726,7 +738,7 @@ pub fn collapse_notify_brick_carved(
     bz: u64,
     mats: MaterialTable,
 ) -> bool {
-    if solver.phase >= PHASE_FILTER {
+    if collapse_edit_status(solver) == Finalizing {
         fail("finish collapse finalization before editing the world")
     }
     let Some(slot_u) = world_chunk_slot(w, coord) else {
@@ -1126,7 +1138,8 @@ fn emit_component_debris(
 ///
 /// Finalization starts after the support queue drains. Keep the same world and
 /// cluster limit until convergence and finish finalization before editing
-/// terrain or notifying the solver. Reads and derived chunk updates may
+/// terrain or notifying the solver. Query `collapse_edit_status` before an edit.
+/// Reads and derived chunk updates may
 /// observe the completed prefix. Each call appends commands for its own
 /// completed components and reports their counts. A cluster is counted on the
 /// call that emits its first debris command and can span subsequent calls.

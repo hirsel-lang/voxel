@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/voxel",
-    version: "1.1.0",
+    version: "1.2.0",
     min_hirsel: "0.4.4",
     description: Some("Deterministic destructible 32^3 voxel engine: L0/L1/L2 OR and AND pyramids, SIMD binary greedy meshing to Quad8/Quad4, hierarchical Amanatides-Woo DDA, 15-bit air connectivity, bounded-depth Even-Shiloach structural collapse, acoustic probes, and RLE/Flate replication."),
     charge: ChargeV1,

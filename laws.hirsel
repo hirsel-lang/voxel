@@ -1953,3 +1953,94 @@ fn a2_large_detached_plate_budget_and_order() -> Result[(), ()] {
     assert(slow.chunks[0].rev == fast.chunks[0].rev)
     Ok(())
 }
+
+fn sever_collapse_wall(mut w: World, mut solver: CollapseSolver, mats: MaterialTable) {
+    let _ = carve_box(mut w, 3, 1, 0, 4, 4, 4)
+    collapse_notify_box_carved(mut solver, w, 3, 1, 0, 4, 4, 4, mats)
+}
+
+/// A2: Edit admission is visible at every budget boundary, even with no output.
+/// Resume the same collapse with different budgets and drain capacities.
+@test
+fn a2_collapse_edit_admission_across_suspensions() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut fast = split_brick_world()
+    let mut f = collapse_solver_new(fast, 0, 60u16, 512, 512, mats)
+    sever_collapse_wall(mut fast, mut f, mats)
+    let mut expected_carves: List[VoxelCarveCmd] = list.with_capacity(16)
+    let mut expected_debris: List[DebrisSpawnCmd] = list.with_capacity(32)
+    let all = collapse_step(mut f, mut fast, 200000, 2u32, mut expected_carves, mut expected_debris)
+    assert(all.converged && all.cleared_voxels == 32u32)
+    let mut seen: Inline[bool, 6] = [false; 6]
+    for budget in 1u64 ..= 7u64 {
+        for capacity in 16u64 ..= 17u64 {
+            let mut slow = split_brick_world()
+            let mut s = collapse_solver_new(slow, 0, 60u16, 512, 512, mats)
+            assert(collapse_edit_status(s) == EditsAllowed)
+            sever_collapse_wall(mut slow, mut s, mats)
+            let mut carves: List[VoxelCarveCmd] = list.with_capacity(8)
+            let mut debris: List[DebrisSpawnCmd] = list.with_capacity(capacity)
+            let mut next_carve: u64 = 0
+            let mut next_debris: u64 = 0
+            let mut empty_finalization = false
+            let mut full = false
+            for _ in 0u64 .. all.work_used + 2 {
+                let zero = collapse_step(mut s, mut slow, 0, 2u32, mut carves, mut debris)
+                assert(zero.work_used == 0 && list.len(carves) == 0 && list.len(debris) == 0)
+                assert(!zero.converged)
+                let phase: u64 = int.widen(s.phase)
+                seen[phase] = true
+                let admission = collapse_edit_status(s)
+                if s.phase == PHASE_SCAN || s.phase == PHASE_NOTIFY {
+                    assert(admission == EditsAllowed)
+                    let outside = ChunkCoord(x: 1, y: 1, z: 1)
+                    assert(!collapse_notify_brick_carved(mut s, slow, outside, 0, 0, 0, mats))
+                } else {
+                    assert(admission == Finalizing)
+                    empty_finalization = empty_finalization || next_debris == 0
+                }
+                let step = collapse_step(mut s, mut slow, budget, 2u32, mut carves, mut debris)
+                assert(step.work_used <= budget)
+                if step.output_full {
+                    assert(collapse_edit_status(s) == Finalizing)
+                    full = true
+                }
+                for cmd in carves {
+                    assert(cmd == expected_carves[next_carve])
+                    next_carve += 1
+                }
+                for cmd in debris {
+                    assert(cmd == expected_debris[next_debris])
+                    next_debris += 1
+                }
+                list.clear(mut carves)
+                list.clear(mut debris)
+                if step.converged {
+                    assert(collapse_edit_status(s) == EditsAllowed)
+                    break
+                }
+            }
+            if budget == 1 {
+                assert(empty_finalization)
+            }
+            if budget == 7 {
+                assert(full)
+            }
+            assert(next_carve == list.len(expected_carves) && next_debris == 32)
+            for x in 0i32 .. 4i32 {
+                for y in 0i32 .. 12i32 {
+                    for z in 0i32 .. 4i32 {
+                        assert(world_material(slow, x, y, z) == world_material(fast, x, y, z))
+                    }
+                }
+            }
+        }
+    }
+    for phase in seen {
+        assert(phase)
+    }
+    let empty = collapse_step(mut f, mut fast, 0, 2u32, mut expected_carves, mut expected_debris)
+    assert(empty.converged && empty.work_used == 0 && empty.cleared_voxels == 0)
+    assert(collapse_edit_status(f) == EditsAllowed)
+    Ok(())
+}
