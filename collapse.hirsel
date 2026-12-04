@@ -45,7 +45,7 @@ type Finalization: send {
     cluster_start: u64,
     cluster_end: u64,
     cluster_limit: u64,
-    cluster_id: u32,
+    cluster_hash: u32,
     cluster_emitted: bool,
 }
 
@@ -90,6 +90,7 @@ pub type CollapseTickResult: key + send + cross {
     debris_clusters: u32,
     work_used: u64,
     output_full: bool,
+    occurrence_exhausted: bool,
 }
 
 /// Preallocated Even-Shiloach structural integrity solver. It owns all of its state, so a
@@ -117,6 +118,7 @@ pub opaque type CollapseSolver: send {
     notify_node: u32,
     notify_dir: u8,
     next_seq: u16,
+    last_occurrence: u64,
 }
 
 /// 64-bit intra-brick 6-connected bit-flood starting from `seed` within `solid`.
@@ -585,7 +587,7 @@ pub fn collapse_solver_new(
             cluster_start: 0,
             cluster_end: 0,
             cluster_limit: 1,
-            cluster_id: 0,
+            cluster_hash: 0,
             cluster_emitted: false,
         ),
         cur_level: 0,
@@ -593,6 +595,7 @@ pub fn collapse_solver_new(
         notify_node: NO_NODE,
         notify_dir: 0,
         next_seq: 0,
+        last_occurrence: 0,
     )
     collapse_rebuild_initial_tree(mut solver, w, mats)
     solver
@@ -1034,7 +1037,7 @@ fn merge_detached_row(mut f: Finalization) noalloc {
 fn begin_cluster(mut f: Finalization) noalloc {
     f.cluster_start = f.cursor
     f.cluster_end = f.cursor + smaller(f.cluster_limit, list.len(f.rows) - f.cursor)
-    f.cluster_id = 0x811C9DC5u32
+    f.cluster_hash = 0x811C9DC5u32
     f.cluster_emitted = false
 }
 
@@ -1107,7 +1110,8 @@ fn emit_component_debris(
     c: Chunk,
     node: SupportNode,
     bits: u64,
-    cluster_id: u32,
+    cluster_hash: u32,
+    cluster_occurrence: u64,
     vel_packed: u16,
     mut out_debris: List[DebrisSpawnCmd],
 ) noalloc {
@@ -1120,7 +1124,8 @@ fn emit_component_debris(
         let y = (((bi >> 3) & 7) << 2) + (bit >> 4)
         let z = ((bi >> 6) << 2) + (bit & 3)
         let cmd = DebrisSpawnCmd(
-            cluster_id,
+            cluster_occurrence,
+            cluster_hash,
             x: int.truncate((node.chunk_coord.x << 5i32) + (int.narrow(x) : i32)),
             y: int.truncate((node.chunk_coord.y << 5i32) + (int.narrow(y) : i32)),
             z: int.truncate((node.chunk_coord.z << 5i32) + (int.narrow(z) : i32)),
@@ -1147,6 +1152,9 @@ fn emit_component_debris(
 /// If either output lacks space for the next component, output_full is true.
 /// That component remains untouched. Drain the output lists or provide larger
 /// ones and resume. Outputs need not be the same lists on successive calls.
+/// If the solver cannot assign an occurrence to every group in this pass,
+/// occurrence_exhausted is true before any terrain or output mutation in the
+/// pass. Replace the solver and start a new occurrence namespace to proceed.
 /// Runs without heap allocation.
 pub fn collapse_step(
     mut solver: CollapseSolver,
@@ -1165,6 +1173,7 @@ pub fn collapse_step(
         debris_clusters: 0,
         work_used: 0,
         output_full: false,
+        occurrence_exhausted: false,
     )
     if solver.phase < PHASE_FILTER {
         if !es_maintain(mut solver, mut left) {
@@ -1192,6 +1201,16 @@ pub fn collapse_step(
             continue
         }
         if solver.phase == PHASE_SORT && solver.finalize.width >= count {
+            let limit = solver.finalize.cluster_limit
+            let groups = count / limit + (if count % limit == 0 {
+                0u64
+            } else {
+                1u64
+            })
+            if groups > 0xFFFFFFFFFFFFFFFFu64 - solver.last_occurrence {
+                res.occurrence_exhausted = true
+                break
+            }
             begin_cluster(mut solver.finalize)
             solver.phase = PHASE_HASH
             continue
@@ -1231,7 +1250,7 @@ pub fn collapse_step(
             merge_detached_row(mut solver.finalize)
         } else if solver.phase == PHASE_HASH {
             let key: u32 = int.truncate(solver.finalize.rows[i].key)
-            solver.finalize.cluster_id = int.wrapping_mul(solver.finalize.cluster_id ^ key,
+            solver.finalize.cluster_hash = int.wrapping_mul(solver.finalize.cluster_hash ^ key,
                 0x01000193u32)
             solver.finalize.cursor += 1
         } else {
@@ -1255,12 +1274,13 @@ pub fn collapse_step(
             if bits != 0 {
                 let vel: u16 = int.truncate((solver.finalize.cluster_end -
                     solver.finalize.cluster_start) & 0x3Fu64)
-                emit_component_debris(w.chunks[slot], node, bits, solver.finalize.cluster_id, vel,
-                    mut out_debris)
                 if !solver.finalize.cluster_emitted {
                     solver.finalize.cluster_emitted = true
+                    solver.last_occurrence += 1
                     res.debris_clusters += 1
                 }
+                emit_component_debris(w.chunks[slot], node, bits, solver.finalize.cluster_hash,
+                    solver.last_occurrence, vel, mut out_debris)
                 res.cleared_voxels += clear_brick_mask_chunk(mut w.chunks[slot], entry.brick_idx,
                     bits)
                 emit_cleared_mask_cmds(entry, bits, before == bits, mut out_carves)

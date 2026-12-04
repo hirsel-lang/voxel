@@ -1432,7 +1432,7 @@ fn a2_collapse_debris_preserves_voxel_material() -> Result[(), ()] {
         assert(!seen[idx])
         seen[idx] = true
         assert(cmd.material_id == materials[int.narrow(z)])
-        assert(cmd.cluster_id == out_debris[0].cluster_id)
+        assert(cmd.cluster_occurrence == out_debris[0].cluster_occurrence)
         assert(world_material(w, 3, y, z) == MAT_AIR)
     }
     for idx in 0u64 .. 32u64 {
@@ -2042,5 +2042,121 @@ fn a2_collapse_edit_admission_across_suspensions() -> Result[(), ()] {
     let empty = collapse_step(mut f, mut fast, 0, 2u32, mut expected_carves, mut expected_debris)
     assert(empty.converged && empty.work_used == 0 && empty.cleared_voxels == 0)
     assert(collapse_edit_status(f) == EditsAllowed)
+    Ok(())
+}
+
+fn occurrence_voxel(b: u64) -> VoxelCoord {
+    VoxelCoord(x: int.narrow((b & 7) * 4 + 1), y: int.narrow(((b >> 3) & 7) * 4 + 1),
+        z: int.narrow((b >> 6) * 4 + 1))
+}
+
+fn occurrence_bricks(seed: u64) -> List[u64] {
+    if seed == 0 {
+        return [40, 57, 101, 114, 181, 183, 225, 238, 294, 300, 434, 440, 444, 481, 491, 511]
+    }
+    let mut bricks: List[u64] = list.with_capacity(64)
+    for b in 0u64 .. 512u64 {
+        if (b * 157 + seed * 31) % 512 < 18 + seed * 4 {
+            list.push(mut bricks, b)
+        }
+    }
+    bricks
+}
+
+fn fill_occurrence_bricks(mut w: World, mut s: CollapseSolver, bricks: List[u64],
+    mats: MaterialTable) {
+    for b in bricks {
+        let q = occurrence_voxel(b)
+        let _ = world_set_voxel(mut w, q.x, q.y, q.z, TEST_MAT_STONE)
+        let _ = collapse_notify_brick_carved(mut s, w, ChunkCoord(x: 0, y: 0, z: 0), b & 7, (b >>
+            3) & 7, b >> 6, mats)
+    }
+}
+
+/// A2: Both adjacent colliding groups retain exact identities. Group members,
+/// order and identities are independent of work and output-drain splits.
+@test
+fn a2_debris_occurrences_across_passes_and_drains() -> Result[(), ()] {
+    let mats = test_materials()
+    for budget in [1u64, 3u64, 19u64, 200000u64] {
+        for capacity in [1u64, 3u64, 64u64] {
+            let mut w = world_new()
+            add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+            let _ = world_set_voxel(mut w, 0, 0, 0, TEST_MAT_GROUND)
+            let mut s = collapse_solver_new(w, 0, 32u16, 512, 512, mats)
+            let mut carves: List[VoxelCarveCmd] = list.with_capacity(capacity)
+            let mut debris: List[DebrisSpawnCmd] = list.with_capacity(capacity)
+            let mut occurrence: u64 = 0
+            let mut carve_seq: u64 = 0
+            for seed in 0u64 .. 7u64 {
+                let bricks = occurrence_bricks(seed)
+                let group = if seed == 0 {
+                    8u64
+                } else {
+                    seed
+                }
+                fill_occurrence_bricks(mut w, mut s, bricks, mats)
+                let mut seen: u64 = 0
+                let mut counted: u64 = 0
+                for _ in 0u64 .. 2000u64 {
+                    let step = collapse_step(mut s, mut w, budget, int.truncate(group), mut carves,
+                        mut debris)
+                    assert(!step.occurrence_exhausted && step.work_used <= budget)
+                    assert(list.len(carves) == list.len(debris))
+                    counted += int.widen(step.debris_clusters)
+                    for i in 0u64 .. list.len(debris) {
+                        let b = bricks[seen]
+                        let q = occurrence_voxel(b)
+                        let d = debris[i]
+                        assert(d.cluster_occurrence == occurrence + 1 + seen / group)
+                        assert(int.widen(d.x) == q.x && int.widen(d.y) == q.y && int.widen(d.z) ==
+                            q.z && d.material_id == TEST_MAT_STONE)
+                        if seed == 0 {
+                            assert(d.cluster_hash == 0xcb2f29c5u32)
+                        }
+                        assert(carves[i] == make_brick_clear_cmd(0, 0, 0, int.truncate(b),
+                            int.truncate(carve_seq)))
+                        assert(world_material(w, q.x, q.y, q.z) == MAT_AIR)
+                        carve_seq += 1
+                        seen += 1
+                    }
+                    list.clear(mut carves)
+                    list.clear(mut debris)
+                    if step.converged {
+                        break
+                    }
+                }
+                assert(seen == list.len(bricks))
+                assert(counted == (seen + group - 1) / group)
+                occurrence += counted
+                assert(collapse_edit_status(s) == EditsAllowed)
+                assert(world_material(w, 0, 0, 0) == TEST_MAT_GROUND)
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a2_debris_occurrence_exhaustion_precedes_world_mutation() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut w = world_new()
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+    let mut s = collapse_solver_new(w, 0, 32u16, 512, 512, mats)
+    s.last_occurrence = 0xFFFFFFFFFFFFFFFEu64
+    let bricks = occurrence_bricks(0)
+    fill_occurrence_bricks(mut w, mut s, bricks, mats)
+    let rev = w.chunks[0].rev
+    let mut carves: List[VoxelCarveCmd] = list.with_capacity(16)
+    let mut debris: List[DebrisSpawnCmd] = list.with_capacity(16)
+    for budget in [200000u64, 0u64, 200000u64] {
+        let step = collapse_step(mut s, mut w, budget, 8u32, mut carves, mut debris)
+        assert(step.occurrence_exhausted && !step.converged && !step.output_full)
+        assert(w.chunks[0].rev == rev && list.len(carves) == 0 && list.len(debris) == 0)
+        for b in bricks {
+            let q = occurrence_voxel(b)
+            assert(world_material(w, q.x, q.y, q.z) == TEST_MAT_STONE)
+        }
+    }
     Ok(())
 }

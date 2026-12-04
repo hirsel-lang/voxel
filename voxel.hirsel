@@ -158,9 +158,9 @@ pub fn hash_carve_cmd_into(mut h: std.sha256.Sha256, cmd: VoxelCarveCmd) noalloc
     hash_u16_le(mut h, cmd.seq)
 }
 
-/// Feed a DebrisSpawnCmd into a SHA-256 state.
+/// Feed the debris content into SHA-256, independent of the solver's occurrence namespace.
 pub fn hash_debris_cmd_into(mut h: std.sha256.Sha256, cmd: DebrisSpawnCmd) noalloc {
-    hash_u32_le(mut h, cmd.cluster_id)
+    hash_u32_le(mut h, cmd.cluster_hash)
     hash_i16_le(mut h, cmd.x)
     hash_i16_le(mut h, cmd.y)
     hash_i16_le(mut h, cmd.z)
