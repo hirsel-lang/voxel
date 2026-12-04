@@ -15,6 +15,32 @@ Deterministic, zero-allocation destructible `32³` voxel engine in pure Hirsel.
 - `wire.hirsel`: 12-byte header + XOR-delta RLE + Raw Flate (level 1) chunk replication with fused zero-allocation RLE decode.
 - `voxel.hirsel`: Top-level package helpers and deterministic SHA-256 state hashing.
 
+## Meshing transparent materials
+
+Materials start in the `Opaque` cull class. Call `material_set_cull_class` with
+`Transparent` for each material ID that belongs in the transparent pass. The
+setting affects meshing. The cells retain their occupancy, collision, structural
+and acoustic behavior.
+
+An opaque cell emits a face toward air or a transparent cell. A transparent cell
+emits a face toward air. Two transparent cells hide their shared interface
+regardless of material ID. The same rules apply at world chunk seams. Only opaque
+cells contribute to ambient occlusion in either pass.
+
+Create output with `mesh_output_new(max_opaque_quads, max_transparent_quads)`.
+Both `mesh_chunk` and `mesh_world_chunk` fill `out.opaque_pass` and `out.transparent_pass`.
+Each pass has the usual Quad8 and optional Quad4 bytes, six face buckets and
+tight bounds. Pass the individual `MeshPass` to `mesh_face_aabb` or
+`hash_mesh_into`. Existing all-opaque scenes keep the same opaque quad bytes,
+bucket order and bounds. An all-opaque caller can give the transparent pass
+zero capacity. If a pass runs out of capacity, meshing fails with
+`mesh pass output capacity exceeded`. Both meshing entry points reuse the
+preallocated buffers and support `bound bytes 0`.
+
+Draw the opaque pass first and use your renderer's blending and ordering for
+the transparent pass. The face buckets specify direction and preserve the
+mesher's traversal order.
+
 ## Servicing structural collapse
 
 Call `collapse_edit_status(solver)` before changing terrain occupancy or materials and notifying the solver. `EditsAllowed` covers an idle solver and suspended support maintenance. `Finalizing` covers all detached-component processing, including calls with no output. Hold edits and notifications until finalization converges. Both phases can report `CollapseTickResult.suspended = true`.
@@ -30,7 +56,7 @@ If the next pass would exhaust the 64-bit occurrence space, the step sets `occur
 Run `hirsel test . --locked` to verify:
 
 - **V1**: Cross-ISA bitwise determinism (pinned SHA-256 across Cranelift, LLVM, x86_64 Linux, and aarch64 Darwin).
-- **V2**: Mesh rasterization vs brute-force exposed faces + AO; hierarchical DDA vs brute-force L0 walk.
+- **V2**: Mesh rasterization vs brute-force exposed faces + AO; hierarchical DDA vs brute-force L0 walk. The transparent culling law covers every ordered air/opaque/transparent pair inside a chunk and across all seam axes.
 - **A1**: Visibility and audio queries never false-occlude on partially solid OR bricks.
 - **A2**: Collapse matches brute-force ground BFS (including split bricks and disjoint touching faces) across multi-tick work-budget suspension. Each debris command retains the material of its cleared voxel.
 - **F1**: `world_fill_box` leaves L0, materials, every mip level and solid sides equal to a per-voxel `world_set_voxel` loop over random boxes crossing chunk and brick borders.

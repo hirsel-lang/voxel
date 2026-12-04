@@ -77,7 +77,7 @@ fn build_crater_chunk() -> voxel.Chunk {
 fn measure_mesh_chunk(clock: Clock, out: Stdout, label: String, c: voxel.Chunk,
     mats: voxel.MaterialTable) waits {
     let mut scratch = voxel.mesher_scratch_new()
-    let mut mout = voxel.mesh_output_new(16384)
+    let mut mout = voxel.mesh_output_new(16384, 0)
     for _ in 0u64 .. 10u64 {
         voxel.mesh_chunk(c, mats, true, mut scratch, mut mout)
     }
@@ -95,7 +95,7 @@ fn measure_mesh_chunk(clock: Clock, out: Stdout, label: String, c: voxel.Chunk,
     let med_us = med_ns / 1000
     let p99_us = p99_ns / 1000
     write_line(out,
-        "V4 \(label): quads=\(mout.quad_count) median=\(med_us)us (\(med_ns)ns) p99=\(p99_us)us (\(p99_ns)ns)\n")
+        "V4 \(label): quads=\(mout.opaque_pass.quad_count) median=\(med_us)us (\(med_ns)ns) p99=\(p99_us)us (\(p99_ns)ns)\n")
 }
 
 fn build_v5_structure(mut w: voxel.World, ox: i32, oz: i32) {

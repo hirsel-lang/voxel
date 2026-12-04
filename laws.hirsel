@@ -56,29 +56,34 @@ fn add_air_chunk(mut w: World, coord: ChunkCoord) {
 }
 
 // --- Independent oracles ---
-fn oracle_solid_isolated(c: Chunk, ix: i32, iy: i32, iz: i32) -> bool noalloc {
-    if ix >= 0 && ix < 32 && iy >= 0 && iy < 32 && iz >= 0 && iz < 32 {
-        return chunk_is_solid(c, int.narrow(ix), int.narrow(iy), int.narrow(iz))
+type MeshOracle {
+    use_world: bool,
+    coord: ChunkCoord,
+    transparent_ids: Inline[u8, 2],
+}
+
+fn oracle_material_at(c: Chunk, w: World, oracle: MeshOracle, x: i32, y: i32, z: i32) -> u8 {
+    if oracle.use_world {
+        let o = oracle.coord
+        return world_material(w, (o.x << 5i32) + x, (o.y << 5i32) + y, (o.z << 5i32) + z)
     }
-    false
-}
-
-fn oracle_solid_world(w: World, coord: ChunkCoord, ix: i32, iy: i32, iz: i32) -> bool {
-    world_is_solid(w, (coord.x << 5i32) + ix, (coord.y << 5i32) + iy, (coord.z << 5i32) + iz)
-}
-
-fn oracle_solid_at(c: Chunk, use_world: bool, w: World, coord: ChunkCoord, ix: i32, iy: i32,
-    iz: i32) -> bool {
-    if use_world {
-        oracle_solid_world(w, coord, ix, iy, iz)
-    } else {
-        oracle_solid_isolated(c, ix, iy, iz)
+    if x < 0 || x >= 32 || y < 0 || y >= 32 || z < 0 || z >= 32 {
+        return MAT_AIR
     }
+    chunk_material(c, int.narrow(x), int.narrow(y), int.narrow(z))
 }
 
-fn oracle_bit(c: Chunk, use_world: bool, w: World, coord: ChunkCoord, ix: i32, iy: i32, iz: i32) ->
-    u32 {
-    if oracle_solid_at(c, use_world, w, coord, ix, iy, iz) {
+fn oracle_transparent(oracle: MeshOracle, mat: u8) -> bool noalloc {
+    mat != MAT_AIR && (mat == oracle.transparent_ids[0] || mat == oracle.transparent_ids[1])
+}
+
+fn oracle_face_visible(oracle: MeshOracle, pass: MaterialCullClass, neighbor: u8) -> bool noalloc {
+    neighbor == MAT_AIR || (pass == Opaque && oracle_transparent(oracle, neighbor))
+}
+
+fn oracle_bit(c: Chunk, w: World, oracle: MeshOracle, x: i32, y: i32, z: i32) -> u32 {
+    let mat = oracle_material_at(c, w, oracle, x, y, z)
+    if mat != MAT_AIR && !oracle_transparent(oracle, mat) {
         1u32
     } else {
         0u32
@@ -90,9 +95,8 @@ fn oracle_bit(c: Chunk, use_world: bool, w: World, coord: ChunkCoord, ix: i32, i
 // u and v for the face, mirrored on -Y (v) and on -X and -Z (u).
 fn oracle_face_ao(
     c: Chunk,
-    use_world: bool,
     w: World,
-    coord: ChunkCoord,
+    oracle: MeshOracle,
     x: i32,
     y: i32,
     z: i32,
@@ -144,10 +148,10 @@ fn oracle_face_ao(
         } else {
             -1
         }
-        let side1 = oracle_bit(c, use_world, w, coord, ax + su * ux, ay + su * uy, az + su * uz)
-        let side2 = oracle_bit(c, use_world, w, coord, ax + sv * vx, ay + sv * vy, az + sv * vz)
-        let diagonal = oracle_bit(c, use_world, w, coord, ax + su * ux + sv * vx, ay + su * uy +
-            sv * vy, az + su * uz + sv * vz)
+        let side1 = oracle_bit(c, w, oracle, ax + su * ux, ay + su * uy, az + su * uz)
+        let side2 = oracle_bit(c, w, oracle, ax + sv * vx, ay + sv * vy, az + sv * vz)
+        let diagonal = oracle_bit(c, w, oracle, ax + su * ux + sv * vx, ay + su * uy + sv * vy, az +
+            su * uz + sv * vz)
         key = key | (oracle_corner_ao(side1, side2, diagonal) << (int.truncate(k * 2) : u8))
     }
     key
@@ -162,10 +166,10 @@ fn oracle_corner_ao(side1: u32, side2: u32, diagonal: u32) -> u8 noalloc {
 
 fn verify_mesh_against_oracle(
     c: Chunk,
-    use_world: bool,
     w: World,
-    coord: ChunkCoord,
-    out: MeshOutput,
+    oracle: MeshOracle,
+    pass: MaterialCullClass,
+    out: MeshPass,
 ) {
     let qcount_u: u64 = int.widen(out.quad_count)
     assert(list.len(out.quad8_bytes) == qcount_u * 8)
@@ -174,10 +178,21 @@ fn verify_mesh_against_oracle(
     list.fill(mut expected, 6144, 0)
     let mut raster: List[u32] = list.with_capacity(6144)
     list.fill(mut raster, 6144, 0)
+    let directions: Inline[(i32, i32, i32), 6] = [
+        (0, 1, 0),
+        (0, -1, 0),
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ]
+    let mut min: Inline[u8, 18] = [32; 18]
+    let mut max: Inline[u8, 18] = [0; 18]
     for y in 0u64 .. 32u64 {
         for x in 0u64 .. 32u64 {
             for z in 0u64 .. 32u64 {
-                if !chunk_is_solid(c, x, y, z) {
+                let mat = chunk_material(c, x, y, z)
+                if mat == MAT_AIR || oracle_transparent(oracle, mat) != (pass == Transparent) {
                     continue
                 }
                 let ix: i32 = int.narrow(x)
@@ -185,27 +200,30 @@ fn verify_mesh_against_oracle(
                 let iz: i32 = int.narrow(z)
                 let col = (y << 5) | x
                 let bit: u32 = 1u32 << (int.truncate(z) : u32)
-                if !oracle_solid_at(c, use_world, w, coord, ix, iy + 1, iz) {
-                    expected[col] = expected[col] | bit
-                }
-                if !oracle_solid_at(c, use_world, w, coord, ix, iy - 1, iz) {
-                    expected[1024 + col] = expected[1024 + col] | bit
-                }
-                if !oracle_solid_at(c, use_world, w, coord, ix + 1, iy, iz) {
-                    expected[2048 + col] = expected[2048 + col] | bit
-                }
-                if !oracle_solid_at(c, use_world, w, coord, ix - 1, iy, iz) {
-                    expected[3072 + col] = expected[3072 + col] | bit
-                }
-                if !oracle_solid_at(c, use_world, w, coord, ix, iy, iz + 1) {
-                    expected[4096 + col] = expected[4096 + col] | bit
-                }
-                if !oracle_solid_at(c, use_world, w, coord, ix, iy, iz - 1) {
-                    expected[5120 + col] = expected[5120 + col] | bit
+                let xyz: Inline[u8, 3] = [int.narrow(x), int.narrow(y), int.narrow(z)]
+                for dir in 0u64 .. 6u64 {
+                    let (dx, dy, dz) = directions[dir]
+                    let neighbor = oracle_material_at(c, w, oracle, ix + dx, iy + dy, iz + dz)
+                    if oracle_face_visible(oracle, pass, neighbor) {
+                        let mask = dir * 1024 + col
+                        expected[mask] = expected[mask] | bit
+                        for axis in 0u64 .. 3u64 {
+                            let b = dir * 3 + axis
+                            let lo = xyz[axis]
+                            let hi = lo + 1
+                            if lo < min[b] {
+                                min[b] = lo
+                            }
+                            if hi > max[b] {
+                                max[b] = hi
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    assert(out.face_aabb_min == min && out.face_aabb_max == max)
     let mut bucket_sum: u32 = 0
     for d in 0u64 .. 6u64 {
         assert(out.face_begin[d] == bucket_sum)
@@ -231,6 +249,9 @@ fn verify_mesh_against_oracle(
         assert(((q4 >> 25u32) & 0x7Fu32) == (mat_u32 & 0x7Fu32))
         let dir_u: u64 = int.widen(dir)
         let f_base = dir_u * 1024
+        let first: u64 = int.widen(out.face_begin[dir_u])
+        let count: u64 = int.widen(out.face_count[dir_u])
+        assert(qi >= first && qi < first + count)
         if dir == FACE_PY || dir == FACE_NY {
             assert(qx + qw <= 32 && qz + qh <= 32)
             for dv in 0u64 .. qh {
@@ -246,9 +267,8 @@ fn verify_mesh_against_oracle(
                     assert(chunk_damage(c, vx, vy, vz) == dmg)
                     let want_ao = oracle_face_ao(
                         c,
-                        use_world,
                         w,
-                        coord,
+                        oracle,
                         int.narrow(vx),
                         int.narrow(vy),
                         int.narrow(vz),
@@ -272,9 +292,8 @@ fn verify_mesh_against_oracle(
                     assert(chunk_damage(c, vx, vy, vz) == dmg)
                     let want_ao = oracle_face_ao(
                         c,
-                        use_world,
                         w,
-                        coord,
+                        oracle,
                         int.narrow(vx),
                         int.narrow(vy),
                         int.narrow(vz),
@@ -298,9 +317,8 @@ fn verify_mesh_against_oracle(
                     assert(chunk_damage(c, vx, vy, vz) == dmg)
                     let want_ao = oracle_face_ao(
                         c,
-                        use_world,
                         w,
-                        coord,
+                        oracle,
                         int.narrow(vx),
                         int.narrow(vy),
                         int.narrow(vz),
@@ -316,14 +334,17 @@ fn verify_mesh_against_oracle(
     }
 }
 
-fn verify_world_mesh_against_oracle(w: World, coord: ChunkCoord, out: MeshOutput) {
+fn verify_world_mesh_against_oracle(w: World, coord: ChunkCoord, transparent_ids: Inline[u8, 2],
+    out: MeshOutput) {
     let slot = option.unwrap(world_chunk_slot(w, coord))
     let mut copy_c = chunk_mixed_empty()
     let mut rle: Bytes = list.with_capacity(65536)
     let dummy = chunk_air()
     encode_chunk_rle(w.chunks[slot], false, dummy, mut rle)
     let _ = result.unwrap(decode_chunk_rle_into(rle, 0, list.len(rle), false, dummy, mut copy_c))
-    verify_mesh_against_oracle(copy_c, true, w, coord, out)
+    let oracle = MeshOracle(use_world: true, coord: coord, transparent_ids: transparent_ids)
+    verify_mesh_against_oracle(copy_c, w, oracle, Opaque, out.opaque_pass)
+    verify_mesh_against_oracle(copy_c, w, oracle, Transparent, out.transparent_pass)
 }
 
 // Brute-force A3 oracle: plain 3D voxel BFS per face pair.
@@ -754,11 +775,11 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
         hash_i32_le(mut h, vc.z)
     }
     let mut mscratch = mesher_scratch_new()
-    let mut mout = mesh_output_new(16384)
+    let mut mout = mesh_output_new(16384, 0)
     for slot in 0u64 .. world_chunk_count(w) {
         let coord = w.coords[slot]
         mesh_world_chunk(w, coord, mats, true, mut mscratch, mut mout)
-        hash_mesh_into(mut h, mout)
+        hash_mesh_into(mut h, mout.opaque_pass)
         hash_chunk_into(mut h, w.chunks[slot])
     }
     let mut rng: u64 = 0xCAFEBABE12345678u64
@@ -819,7 +840,7 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
 fn m1_y_faces_run_u_along_x() -> Result[(), ()] {
     let mats = test_materials()
     let mut mscratch = mesher_scratch_new()
-    let mut mout = mesh_output_new(64)
+    let mut mout = mesh_output_new(64, 0)
     let mut slab = chunk_mixed_empty()
     for x in 4u64 .. 7u64 {
         for z in 7u64 .. 9u64 {
@@ -828,8 +849,8 @@ fn m1_y_faces_run_u_along_x() -> Result[(), ()] {
     }
     mesh_chunk(slab, mats, true, mut mscratch, mut mout)
     let mut seen_y: u64 = 0
-    for qi in 0u64 .. int.widen(mout.quad_count) {
-        let w0: u32 = list.word_le(mout.quad8_bytes, qi * 8)
+    for qi in 0u64 .. int.widen(mout.opaque_pass.quad_count) {
+        let w0: u32 = list.word_le(mout.opaque_pass.quad8_bytes, qi * 8)
         let dir = (w0 >> 25u32) & 7u32
         if dir == 0u32 || dir == 1u32 {
             assert((w0 & 31u32) == 4u32)
@@ -854,7 +875,7 @@ fn m1_y_faces_run_u_along_x() -> Result[(), ()] {
 fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
     let mats = test_materials()
     let mut mscratch = mesher_scratch_new()
-    let mut mout = mesh_output_new(64)
+    let mut mout = mesh_output_new(64, 0)
     // Neighbour (x, y, z) per placement.
     let nbr: Inline[u64, 24] = [
         6,
@@ -939,9 +960,9 @@ fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
         let _ = chunk_set_voxel(mut c, nbr[p * 3], nbr[p * 3 + 1], nbr[p * 3 + 2], TEST_MAT_STONE)
         mesh_chunk(c, mats, true, mut mscratch, mut mout)
         let mut seen: u64 = 0
-        for qi in 0u64 .. int.widen(mout.quad_count) {
-            let w0: u32 = list.word_le(mout.quad8_bytes, qi * 8)
-            let w1: u32 = list.word_le(mout.quad8_bytes, qi * 8 + 4)
+        for qi in 0u64 .. int.widen(mout.opaque_pass.quad_count) {
+            let w0: u32 = list.word_le(mout.opaque_pass.quad8_bytes, qi * 8)
+            let w1: u32 = list.word_le(mout.opaque_pass.quad8_bytes, qi * 8 + 4)
             if (w0 & 0x7FFFu32) != (5u32 | (5u32 << 5u32) | (5u32 << 10u32)) {
                 continue
             }
@@ -970,7 +991,7 @@ fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
 fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let mats = test_materials()
     let mut mscratch = mesher_scratch_new()
-    let mut mout = mesh_output_new(32768)
+    let mut mout = mesh_output_new(32768, 0)
     let empty_w = world_new()
     // Case 1: 3D checkerboard in 16^3 subvolume (worst-case zero greedy merge, max faces).
     let mut chk = chunk_mixed_empty()
@@ -984,7 +1005,9 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
         }
     }
     mesh_chunk(chk, mats, true, mut mscratch, mut mout)
-    verify_mesh_against_oracle(chk, false, empty_w, ChunkCoord(x: 0, y: 0, z: 0), mout)
+    let isolated = MeshOracle(use_world: false, coord: ChunkCoord(x: 0, y: 0, z: 0),
+        transparent_ids: [0, 0])
+    verify_mesh_against_oracle(chk, empty_w, isolated, Opaque, mout.opaque_pass)
     // Case 2: Hollow sphere + blast craters + multiple materials & damage tiers.
     let mut crater = chunk_mixed_empty()
     for y in 0u64 .. 32u64 {
@@ -1012,7 +1035,7 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let _ = carve_sphere_chunk(mut crater, 22, 18, 12, 3)
     let _ = carve_box_chunk(mut crater, 14, 0, 14, 18, 32, 18)
     mesh_chunk(crater, mats, true, mut mscratch, mut mout)
-    verify_mesh_against_oracle(crater, false, empty_w, ChunkCoord(x: 0, y: 0, z: 0), mout)
+    verify_mesh_against_oracle(crater, empty_w, isolated, Opaque, mout.opaque_pass)
     // Case 3: Cross-chunk boundary carves with 26-neighbor AO and culling.
     let mut w = world_new()
     for cy in 0i32 .. 2i32 {
@@ -1039,10 +1062,10 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let _ = carve_box(mut w, 28, 30, 14, 36, 38, 50)
     let c000 = ChunkCoord(x: 0, y: 0, z: 0)
     mesh_world_chunk(w, c000, mats, true, mut mscratch, mut mout)
-    verify_world_mesh_against_oracle(w, c000, mout)
+    verify_world_mesh_against_oracle(w, c000, [0, 0], mout)
     let c111 = ChunkCoord(x: 1, y: 1, z: 1)
     mesh_world_chunk(w, c111, mats, true, mut mscratch, mut mout)
-    verify_world_mesh_against_oracle(w, c111, mout)
+    verify_world_mesh_against_oracle(w, c111, [0, 0], mout)
     // Part B: Hierarchical DDA vs plain voxel-by-voxel L0 walk across all 8 octants.
     let mut rng: u64 = 0x0123456789ABCDEFu64
     let mut hier_steps: u64 = 0
@@ -1102,6 +1125,93 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
 // ============================================================================
 /// A1: Catches the "hidden in plain sight" bug where a visibility or audio ray
 /// stops early on a partially-solid OR brick. Verifies fully solid AND bricks early-out identically to L0.
+// Place every ordered pair of air, two opaque IDs and two transparent IDs in
+// one scene per axis. The first pair lies inside a chunk, the second crosses a
+// negative-to-zero chunk seam. Check both seam directions and both output passes.
+@test
+fn m3_transparent_culling_matches_face_oracle() -> Result[(), ()] {
+    let ids: Inline[u8, 5] = [MAT_AIR, TEST_MAT_STONE, TEST_MAT_TIMBER, TEST_MAT_PANE, 233]
+    let transparent_ids: Inline[u8, 2] = [TEST_MAT_PANE, 233]
+    let mut mats = test_materials()
+    material_set_cull_class(mut mats, TEST_MAT_PANE, Transparent)
+    material_set_cull_class(mut mats, 233, Transparent)
+    let mut scratch = mesher_scratch_new()
+    let mut out = mesh_output_new(512, 512)
+    let origin = ChunkCoord(x: 0, y: 0, z: 0)
+    for axis in 0u64 .. 3u64 {
+        let mut w = world_new()
+        let near = mesh_test_coord(axis, -1, 0, 0)
+        let adjacent = ChunkCoord(x: near.x, y: near.y, z: near.z)
+        for i in 0u64 .. 5u64 {
+            for j in 0u64 .. 5u64 {
+                let u: i32 = int.narrow(4 + i * 4)
+                let v: i32 = int.narrow(4 + j * 4)
+                let a = mesh_test_coord(axis, 12, u, v)
+                let b = mesh_test_coord(axis, 13, u, v)
+                let left = mesh_test_coord(axis, -1, u, v)
+                let right = mesh_test_coord(axis, 0, u, v)
+                let _ = world_set_voxel(mut w, a.x, a.y, a.z, ids[i])
+                let _ = world_set_voxel(mut w, b.x, b.y, b.z, ids[j])
+                let _ = world_set_voxel(mut w, left.x, left.y, left.z, ids[i])
+                let _ = world_set_voxel(mut w, right.x, right.y, right.z, ids[j])
+            }
+        }
+        // Diagonal cells straddling the seam exercise AO separately from face culling.
+        let diagonal = mesh_test_coord(axis, -1, 5, 7)
+        let _ = world_set_voxel(mut w, diagonal.x, diagonal.y, diagonal.z, TEST_MAT_PANE)
+        let corner = mesh_test_coord(axis, -1, 3, 9)
+        let _ = world_set_voxel(mut w, corner.x, corner.y, corner.z, TEST_MAT_STONE)
+        let zero = bound bytes 0 {
+            mesh_world_chunk(w, adjacent, mats, true, mut scratch, mut out)
+        }
+        let _ = result.unwrap(zero)
+        verify_world_mesh_against_oracle(w, adjacent, transparent_ids, out)
+        mesh_world_chunk(w, origin, mats, true, mut scratch, mut out)
+        verify_world_mesh_against_oracle(w, origin, transparent_ids, out)
+        let slot = option.unwrap(world_chunk_slot(w, origin))
+        let c = w.chunks[slot]
+        mesh_chunk(c, mats, true, mut scratch, mut out)
+        let isolated = MeshOracle(use_world: false, coord: origin, transparent_ids: transparent_ids)
+        verify_mesh_against_oracle(c, w, isolated, Opaque, out.opaque_pass)
+        verify_mesh_against_oracle(c, w, isolated, Transparent, out.transparent_pass)
+    }
+    // A homogeneous transparent neighbor must suppress the entire shared face.
+    let mut solid_world = world_new()
+    let below = ChunkCoord(x: 0, y: -1, z: 0)
+    add_solid_chunk(mut solid_world, below, TEST_MAT_PANE)
+    add_solid_chunk(mut solid_world, origin, 233)
+    mesh_world_chunk(solid_world, origin, mats, true, mut scratch, mut out)
+    verify_world_mesh_against_oracle(solid_world, origin, transparent_ids, out)
+    for dir in 0u64 .. 6u64 {
+        assert(out.transparent_pass.face_count[dir] == if dir == int.widen(FACE_NY) {
+            0u32
+        } else {
+            1u32
+        })
+    }
+    // Reclassifying one material exposes the opaque side of that seam.
+    material_set_cull_class(mut mats, 233, Opaque)
+    mesh_world_chunk(solid_world, origin, mats, true, mut scratch, mut out)
+    verify_world_mesh_against_oracle(solid_world, origin, [TEST_MAT_PANE, MAT_AIR], out)
+    // Reusing the output after an empty chunk must drop both previous passes.
+    let air = chunk_air()
+    mesh_chunk(air, mats, true, mut scratch, mut out)
+    let isolated = MeshOracle(use_world: false, coord: origin, transparent_ids: transparent_ids)
+    verify_mesh_against_oracle(air, solid_world, isolated, Opaque, out.opaque_pass)
+    verify_mesh_against_oracle(air, solid_world, isolated, Transparent, out.transparent_pass)
+    Ok(())
+}
+
+fn mesh_test_coord(axis: u64, along: i32, u: i32, v: i32) -> VoxelCoord noalloc {
+    if axis == 0 {
+        VoxelCoord(x: along, y: u, z: v)
+    } else if axis == 1 {
+        VoxelCoord(x: u, y: along, z: v)
+    } else {
+        VoxelCoord(x: u, y: v, z: along)
+    }
+}
+
 @test
 fn a1_visibility_never_false_occludes() -> Result[(), ()] {
     let mats = test_materials()
@@ -1515,7 +1625,7 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
     add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
     build_structure(mut w, 4, 4, 12, 12, TEST_MAT_STONE)
     let mut mscratch = mesher_scratch_new()
-    let mut mout = mesh_output_new(16384)
+    let mut mout = mesh_output_new(16384, 0)
     let mut air_scratch = air_flood_scratch_new()
     let mut solver = collapse_solver_new(w, 0, 32u16, 8192, 1024, mats)
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(2048)
@@ -1535,7 +1645,7 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
     )
     let zero_res = bound bytes 0 {
         mesh_chunk(w.chunks[0], mats, true, mut mscratch, mut mout)
-        assert(mout.quad_count > 0u32)
+        assert(mout.opaque_pass.quad_count > 0u32)
         let carved = carve_sphere(mut w, 10, 2, 10, 3)
         assert(carved > 0u32)
         let hb = dda_raycast_ballistic(w, ray)

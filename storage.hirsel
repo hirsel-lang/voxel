@@ -64,6 +64,9 @@ pub type VoxelCoord: key + send + cross + codec {
     z: i32,
 }
 
+/// Controls face culling and pass selection in the chunk mesher.
+pub type MaterialCullClass: key + send + cross = Opaque | Transparent
+
 /// Caller-supplied per-material properties for structural collapse (A2), meshing, and acoustics (A8).
 pub type MaterialTable: key + send + cross {
     // Structural span limit in 4x4x4 bricks (0 = cannot carry support).
@@ -76,6 +79,8 @@ pub type MaterialTable: key + send + cross {
     emissive: Inline[bool, 256],
     // Palette tint id (0..15) for Quad8.
     tint_id: Inline[u8, 256],
+    // One transparent bit per material id.
+    transparent_materials: Inline[u64, 4],
 }
 
 /// Construct a generic MaterialTable where material 0 is air and materials 1..255
@@ -95,6 +100,7 @@ pub fn material_table_new(default_span_bricks: u8, default_acoustic_weight_fp: u
         acoustic_weight_fp,
         emissive,
         tint_id,
+        transparent_materials: [0; 4],
     )
 }
 
@@ -117,6 +123,26 @@ pub fn material_set(
     mats.acoustic_weight_fp[idx] = acoustic_weight_fp
     mats.emissive[idx] = emissive
     mats.tint_id[idx] = tint_id & 0xFu8
+}
+
+/// Set how a non-air material participates in mesh culling. New tables are all opaque.
+pub fn material_set_cull_class(mut mats: MaterialTable, id: u8, class: MaterialCullClass) noalloc {
+    if id == MAT_AIR {
+        return
+    }
+    let word: u64 = int.widen(id >> 6u8)
+    let bit = 1u64 << (int.widen(id & 63u8) : u64)
+    if class == Transparent {
+        mats.transparent_materials[word] = mats.transparent_materials[word] | bit
+    } else {
+        mats.transparent_materials[word] = mats.transparent_materials[word] & ~bit
+    }
+}
+
+fn material_is_transparent(mats: MaterialTable, id: u8) -> bool noalloc {
+    let word: u64 = int.widen(id >> 6u8)
+    let bit = 1u64 << (int.widen(id & 63u8) : u64)
+    (mats.transparent_materials[word] & bit) != 0
 }
 
 /// A 32^3 voxel chunk with L0 occupancy, L1/L2 OR and AND pyramids,

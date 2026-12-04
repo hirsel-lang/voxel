@@ -11,8 +11,10 @@ const P_MASK_32: u64 = 0x00000001FFFFFFFE
 
 /// Reusable scratch arena for zero-allocation chunk meshing (`bound bytes 0`).
 pub type MesherScratch: send {
-    // 34 x 34 padded occupancy bitplane (bits 1..32 = interior z=0..31, bit 0 = z=-1, bit 33 = z=32).
+    // 34 x 34 padded opaque occupancy bitplane (bits 1..32 = interior z=0..31, bit 0 = z=-1, bit 33 = z=32).
     pad_occ: List[u64],
+    // All occupied voxels, including transparent ones, when the table has transparency.
+    pad_solid: List[u64],
     // 6 x 32 x 32 face masks (bit 0..31 = interior coordinate along Z for dirs 0..5).
     face_masks: List[u32],
     // Transposed slice masks for +Z/-Z faces (32 slices x 32 rows of x-bits).
@@ -25,8 +27,8 @@ pub type MesherScratch: send {
     slice_ao: List[u8],
 }
 
-/// Packed mesh output for one chunk (all buffers preallocated and reused under `bound bytes 0`).
-pub type MeshOutput: send {
+/// Packed quads and face buckets for one rendering pass.
+pub type MeshPass: send {
     // Packed Quad8 (8 bytes each, 2 x u32 little-endian, PROSPECT §3).
     quad8_bytes: Bytes,
     // Packed Quad4 (4 bytes each, 1 x u32 little-endian, PROSPECT §3).
@@ -41,6 +43,12 @@ pub type MeshOutput: send {
     face_aabb_max: Inline[u8, 18],
     // Exact total quad count.
     quad_count: u32,
+}
+
+/// Both passes for one chunk. Each pass has its own quad indices and bounds.
+pub type MeshOutput: send {
+    opaque_pass: MeshPass,
+    transparent_pass: MeshPass,
 }
 
 /// 26-neighbor occupancy snapshot passed into the mesher for exact cross-chunk culling & AO.
@@ -89,6 +97,8 @@ pub fn gather_neighbors(w: World, coord: ChunkCoord) -> NeighborSlots {
 pub fn mesher_scratch_new() -> MesherScratch {
     let mut pad_occ: List[u64] = list.with_capacity(PAD_COLS)
     list.fill(mut pad_occ, PAD_COLS, 0)
+    let mut pad_solid: List[u64] = list.with_capacity(PAD_COLS)
+    list.fill(mut pad_solid, PAD_COLS, 0)
     let mut face_masks: List[u32] = list.with_capacity(FACE_MASK_WORDS)
     list.fill(mut face_masks, FACE_MASK_WORDS, 0)
     let mut z_slice_masks: List[u32] = list.with_capacity(CHUNK_COLS)
@@ -101,6 +111,7 @@ pub fn mesher_scratch_new() -> MesherScratch {
     list.fill(mut slice_ao, CHUNK_COLS, 0)
     MesherScratch(
         pad_occ: take pad_occ,
+        pad_solid: take pad_solid,
         face_masks: take face_masks,
         z_slice_masks: take z_slice_masks,
         slice_keys: take slice_keys,
@@ -109,9 +120,14 @@ pub fn mesher_scratch_new() -> MesherScratch {
     )
 }
 
-/// Allocate one reusable MeshOutput sized for up to `max_quads` quads (default 16384 covers worst-case 32^3).
-pub fn mesh_output_new(max_quads: u64) -> MeshOutput {
-    MeshOutput(
+/// Allocate reusable output with separate quad capacities. Meshing fails on capacity exhaustion.
+pub fn mesh_output_new(max_opaque_quads: u64, max_transparent_quads: u64) -> MeshOutput {
+    MeshOutput(opaque_pass: mesh_pass_new(max_opaque_quads),
+        transparent_pass: mesh_pass_new(max_transparent_quads))
+}
+
+fn mesh_pass_new(max_quads: u64) -> MeshPass {
+    MeshPass(
         quad8_bytes: list.with_capacity(max_quads * 8),
         quad4_bytes: list.with_capacity(max_quads * 4),
         face_begin: [0; 6],
@@ -158,37 +174,67 @@ pub fn corner_ao(s1: u32, s2: u32, c: u32) -> u32 noalloc {
     }
 }
 
-fn slot_col_occ(w: World, slot: u64, x: u64, y: u64) -> u32 noalloc {
+fn mesh_col_occ(c: Chunk, x: u64, y: u64, mats: MaterialTable, opaque_only: bool) -> u32 noalloc {
+    let occ = chunk_col_occ(c, x, y)
+    if !opaque_only || occ == 0 {
+        return occ
+    }
+    if c.homogeneous_mat != HOMO_MIXED {
+        return if material_is_transparent(mats, c.homogeneous_mat) {
+            0u32
+        } else {
+            occ
+        }
+    }
+    let mut transparent: u32 = 0
+    let mut remaining = occ
+    while remaining != 0 {
+        let z = int.trailing_zeros(remaining)
+        if material_is_transparent(mats, chunk_material(c, x, y, int.widen(z))) {
+            transparent = transparent | (1u32 << z)
+        }
+        remaining = remaining & (remaining - 1)
+    }
+    occ & ~transparent
+}
+
+fn slot_col_occ(w: World, slot: u64, x: u64, y: u64, mats: MaterialTable, opaque_only: bool) ->
+    u32 noalloc {
     if slot == NO_NEIGHBOR {
         return 0
     }
-    chunk_col_occ(w.chunks[slot], x, y)
+    mesh_col_occ(w.chunks[slot], x, y, mats, opaque_only)
 }
 
-fn slot_bit_occ(w: World, slot: u64, x: u64, y: u64, z: u64) -> u64 noalloc {
+fn slot_bit_occ(w: World, slot: u64, x: u64, y: u64, z: u64, mats: MaterialTable,
+    opaque_only: bool) -> u64 noalloc {
     if slot == NO_NEIGHBOR {
         return 0
     }
-    let col = chunk_col_occ(w.chunks[slot], x, y)
-    let bit32: u32 = (col >> (int.truncate(z) : u32)) & 1u32
-    let bit64: u64 = int.widen(bit32)
-    bit64
+    let c = w.chunks[slot]
+    if !chunk_is_solid(c, x, y, z) || (opaque_only && material_is_transparent(mats,
+        chunk_material(c, x, y, z))) {
+        return 0
+    }
+    1
 }
 
-fn assemble_padded_isolated(c: Chunk, mut pad_occ: List[u64]) noalloc {
+fn assemble_padded_isolated(c: Chunk, mats: MaterialTable, opaque_only: bool, mut pad_occ: List[
+    u64]) noalloc {
     list.fill_slice(mut pad_occ, 0, PAD_COLS, 0)
     // Interior 32x32 columns shifted << 1 so bit 1..32 holds z = 0..31.
     for y in 0u64 .. 32u64 {
         let dst_row = (y + 1) * PAD_STRIDE + 1
         for x in 0u64 .. 32u64 {
-            let col: u64 = int.widen(chunk_col_occ(c, x, y))
+            let col: u64 = int.widen(mesh_col_occ(c, x, y, mats, opaque_only))
             pad_occ[dst_row + x] = col << 1
         }
     }
 }
 
-fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: List[u64]) noalloc {
-    assemble_padded_isolated(c, mut pad_occ)
+fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mats: MaterialTable,
+    opaque_only: bool, mut pad_occ: List[u64]) noalloc {
+    assemble_padded_isolated(c, mats, opaque_only, mut pad_occ)
     let s_nz = nb.slots[neighbor_index(0, 0, -1)]
     let s_pz = nb.slots[neighbor_index(0, 0, 1)]
     let s_nx = nb.slots[neighbor_index(-1, 0, 0)]
@@ -200,8 +246,8 @@ fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: Lis
         for y in 0u64 .. 32u64 {
             let dst_row = (y + 1) * PAD_STRIDE + 1
             for x in 0u64 .. 32u64 {
-                let b_lo = slot_bit_occ(w, s_nz, x, y, 31)
-                let b_hi = slot_bit_occ(w, s_pz, x, y, 0) << 33
+                let b_lo = slot_bit_occ(w, s_nz, x, y, 31, mats, opaque_only)
+                let b_hi = slot_bit_occ(w, s_pz, x, y, 0, mats, opaque_only) << 33
                 pad_occ[dst_row + x] = pad_occ[dst_row + x] | b_lo | b_hi
             }
         }
@@ -213,14 +259,15 @@ fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: Lis
     let s_px_pz = nb.slots[neighbor_index(1, 0, 1)]
     for y in 0u64 .. 32u64 {
         let dst_row = (y + 1) * PAD_STRIDE
-        let col_nx: u64 = int.widen(slot_col_occ(w, s_nx, 31, y))
+        let col_nx: u64 = int.widen(slot_col_occ(w, s_nx, 31, y, mats, opaque_only))
         let mut w_nx: u64 = col_nx << 1
-        w_nx = w_nx | slot_bit_occ(w, s_nx_nz, 31, y, 31) | (slot_bit_occ(w, s_nx_pz, 31, y, 0) <<
-            33)
+        w_nx = w_nx | slot_bit_occ(w, s_nx_nz, 31, y, 31, mats, opaque_only) | (slot_bit_occ(w,
+            s_nx_pz, 31, y, 0, mats, opaque_only) << 33)
         pad_occ[dst_row] = w_nx
-        let col_px: u64 = int.widen(slot_col_occ(w, s_px, 0, y))
+        let col_px: u64 = int.widen(slot_col_occ(w, s_px, 0, y, mats, opaque_only))
         let mut w_px: u64 = col_px << 1
-        w_px = w_px | slot_bit_occ(w, s_px_nz, 0, y, 31) | (slot_bit_occ(w, s_px_pz, 0, y, 0) << 33)
+        w_px = w_px | slot_bit_occ(w, s_px_nz, 0, y, 31, mats, opaque_only) | (slot_bit_occ(w,
+            s_px_pz, 0, y, 0, mats, opaque_only) << 33)
         pad_occ[dst_row + 33] = w_px
     }
     // Y = -1 (py = 0) and Y = 32 (py = 33) strips for x = 0..31.
@@ -229,14 +276,15 @@ fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: Lis
     let s_py_nz = nb.slots[neighbor_index(0, 1, -1)]
     let s_py_pz = nb.slots[neighbor_index(0, 1, 1)]
     for x in 0u64 .. 32u64 {
-        let col_ny: u64 = int.widen(slot_col_occ(w, s_ny, x, 31))
+        let col_ny: u64 = int.widen(slot_col_occ(w, s_ny, x, 31, mats, opaque_only))
         let mut w_ny: u64 = col_ny << 1
-        w_ny = w_ny | slot_bit_occ(w, s_ny_nz, x, 31, 31) | (slot_bit_occ(w, s_ny_pz, x, 31, 0) <<
-            33)
+        w_ny = w_ny | slot_bit_occ(w, s_ny_nz, x, 31, 31, mats, opaque_only) | (slot_bit_occ(w,
+            s_ny_pz, x, 31, 0, mats, opaque_only) << 33)
         pad_occ[x + 1] = w_ny
-        let col_py: u64 = int.widen(slot_col_occ(w, s_py, x, 0))
+        let col_py: u64 = int.widen(slot_col_occ(w, s_py, x, 0, mats, opaque_only))
         let mut w_py: u64 = col_py << 1
-        w_py = w_py | slot_bit_occ(w, s_py_nz, x, 0, 31) | (slot_bit_occ(w, s_py_pz, x, 0, 0) << 33)
+        w_py = w_py | slot_bit_occ(w, s_py_nz, x, 0, 31, mats, opaque_only) | (slot_bit_occ(w,
+            s_py_pz, x, 0, 0, mats, opaque_only) << 33)
         pad_occ[33 * PAD_STRIDE + x + 1] = w_py
     }
     // 4 edge/corner columns: (0,0), (33,0), (0,33), (33,33).
@@ -251,9 +299,10 @@ fn assemble_padded_world(c: Chunk, w: World, nb: NeighborSlots, mut pad_occ: Lis
         let sc = nb.slots[neighbor_index(dx, dy, 0)]
         let sc_nz = nb.slots[neighbor_index(dx, dy, -1)]
         let sc_pz = nb.slots[neighbor_index(dx, dy, 1)]
-        let col_c: u64 = int.widen(slot_col_occ(w, sc, lx, ly))
+        let col_c: u64 = int.widen(slot_col_occ(w, sc, lx, ly, mats, opaque_only))
         let mut cw: u64 = col_c << 1
-        cw = cw | slot_bit_occ(w, sc_nz, lx, ly, 31) | (slot_bit_occ(w, sc_pz, lx, ly, 0) << 33)
+        cw = cw | slot_bit_occ(w, sc_nz, lx, ly, 31, mats, opaque_only) | (slot_bit_occ(w, sc_pz,
+            lx, ly, 0, mats, opaque_only) << 33)
         pad_occ[py * PAD_STRIDE + px] = cw
     }
 }
@@ -266,8 +315,10 @@ fn store_u32x4_from_u64x4(mut dst: List[u32], at: u64, v: Simd[u64, 4]) noalloc 
     list.set_lanes(mut dst, at, words)
 }
 
-// Step 2: SIMD 6-direction bitwise face culling (Simd[u64, 4], 256 iterations total).
-fn cull_faces_simd(pad_occ: List[u64], mut face_masks: List[u32]) noalloc {
+// The opaque pass uses opaque blockers. The transparent pass uses all occupied
+// blockers and selects its source cells by subtracting the opaque bitplane.
+fn cull_faces_simd(blockers: List[u64], opaque_cells: List[u64], transparent: bool,
+    mut face_masks: List[u32]) noalloc {
     let pmask: Simd[u64, 4] = simd.splat(P_MASK_32)
     let mut y: u64 = 1
     while y <= 32 {
@@ -275,12 +326,16 @@ fn cull_faces_simd(pad_occ: List[u64], mut face_masks: List[u32]) noalloc {
         let f_row = (y - 1) << 5
         let mut x: u64 = 1
         while x <= 32 {
-            let cur: Simd[u64, 4] = list.lanes(pad_occ, row + x)
-            let solid: Simd[u64, 4] = cur & pmask
-            let py: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row + PAD_STRIDE + x)) >> 1u64
-            let ny: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row - PAD_STRIDE + x)) >> 1u64
-            let px: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row + x + 1)) >> 1u64
-            let nx: Simd[u64, 4] = (solid & ~list.lanes(pad_occ, row + x - 1)) >> 1u64
+            let cur: Simd[u64, 4] = list.lanes(blockers, row + x)
+            let solid: Simd[u64, 4] = if transparent {
+                (cur & ~list.lanes(opaque_cells, row + x)) & pmask
+            } else {
+                cur & pmask
+            }
+            let py: Simd[u64, 4] = (solid & ~list.lanes(blockers, row + PAD_STRIDE + x)) >> 1u64
+            let ny: Simd[u64, 4] = (solid & ~list.lanes(blockers, row - PAD_STRIDE + x)) >> 1u64
+            let px: Simd[u64, 4] = (solid & ~list.lanes(blockers, row + x + 1)) >> 1u64
+            let nx: Simd[u64, 4] = (solid & ~list.lanes(blockers, row + x - 1)) >> 1u64
             let pz: Simd[u64, 4] = (solid & ~(cur >> 1u64)) >> 1u64
             let nz: Simd[u64, 4] = (solid & ~(cur << 1u64)) >> 1u64
             let off = f_row | (x - 1)
@@ -378,22 +433,18 @@ fn compute_face_ao(pad_occ: List[u64], x: u64, y: u64, z: u64, dir: u8) -> u8 no
     }
 }
 
-fn write_u32_le_within(mut out: Bytes, word: u32) -> bool noalloc {
+fn write_u32_le_within(mut out: Bytes, word: u32) noalloc {
     let b0: u8 = int.truncate(word & 0xFFu32)
     let b1: u8 = int.truncate((word >> 8u32) & 0xFFu32)
     let b2: u8 = int.truncate((word >> 16u32) & 0xFFu32)
     let b3: u8 = int.truncate((word >> 24u32) & 0xFFu32)
-    if list.len(out) + 4 > list.capacity(out) {
-        return false
-    }
     let _ = list.push_within(mut out, b0)
     let _ = list.push_within(mut out, b1)
     let _ = list.push_within(mut out, b2)
     let _ = list.push_within(mut out, b3)
-    true
 }
 
-fn update_face_aabb(mut out: MeshOutput, dir: u8, x0: u8, y0: u8, z0: u8, x1: u8, y1: u8,
+fn update_face_aabb(mut out: MeshPass, dir: u8, x0: u8, y0: u8, z0: u8, x1: u8, y1: u8,
     z1: u8) noalloc {
     let dir_u: u64 = int.widen(dir)
     let base: u64 = dir_u * 3
@@ -418,7 +469,7 @@ fn update_face_aabb(mut out: MeshOutput, dir: u8, x0: u8, y0: u8, z0: u8, x1: u8
 }
 
 fn emit_quad(
-    mut out: MeshOutput,
+    mut out: MeshPass,
     dir: u8,
     s: u64,
     u0: u64,
@@ -480,11 +531,12 @@ fn emit_quad(
         em,
     )
     let w1 = pack_quad8_word1(int.widen(ao_key), mat_id, 15u32, tint)
-    let ok0 = write_u32_le_within(mut out.quad8_bytes, w0)
-    let ok1 = write_u32_le_within(mut out.quad8_bytes, w1)
-    if !ok0 || !ok1 {
-        return
+    if list.capacity(out.quad8_bytes) - list.len(out.quad8_bytes) < 8 || (emit_quad4 &&
+        list.capacity(out.quad4_bytes) - list.len(out.quad4_bytes) < 4) {
+        fail("mesh pass output capacity exceeded")
     }
+    write_u32_le_within(mut out.quad8_bytes, w0)
+    write_u32_le_within(mut out.quad8_bytes, w1)
     if emit_quad4 {
         let q4 = pack_quad4(
             int.truncate(qx),
@@ -494,7 +546,7 @@ fn emit_quad(
             int.truncate(h - 1),
             mat_id & 0x7Fu32,
         )
-        let _ = write_u32_le_within(mut out.quad4_bytes, q4)
+        write_u32_le_within(mut out.quad4_bytes, q4)
     }
     update_face_aabb(
         mut out,
@@ -516,7 +568,7 @@ fn greedy_merge_slice(
     mut scratch: MesherScratch,
     mats: MaterialTable,
     emit_quad4: bool,
-    mut out: MeshOutput,
+    mut out: MeshPass,
 ) noalloc {
     for v in 0u64 .. 32u64 {
         let mut row_mask = scratch.slice_bits[v]
@@ -566,15 +618,14 @@ fn greedy_merge_slice(
     }
 }
 
-// Run SIMD face culling + AO + greedy merging after `scratch.pad_occ` has been assembled.
-fn mesh_from_padded(
+// Bake AO and merge the culled faces with the same quad layout in both passes.
+fn mesh_culled_faces(
     c: Chunk,
     mats: MaterialTable,
     emit_quad4: bool,
     mut scratch: MesherScratch,
-    mut out: MeshOutput,
+    mut out: MeshPass,
 ) {
-    cull_faces_simd(scratch.pad_occ, mut scratch.face_masks)
     let has_damage = list.len(c.damage_2b) > 0
     // Faces 0 (+Y) and 1 (-Y): s = y, u = x, v = z. The face masks hold z bits per (y, x)
     // column, so each y slice is transposed into rows of x bits per z (slice_bits starts zero
@@ -745,7 +796,7 @@ fn mesh_from_padded(
     }
 }
 
-fn reset_mesh_output(mut out: MeshOutput) {
+fn reset_mesh_output(mut out: MeshPass) {
     list.clear(mut out.quad8_bytes)
     list.clear(mut out.quad4_bytes)
     out.face_begin = [0; 6]
@@ -753,6 +804,21 @@ fn reset_mesh_output(mut out: MeshOutput) {
     out.face_aabb_min = [32; 18]
     out.face_aabb_max = [0; 18]
     out.quad_count = 0
+}
+
+fn has_transparent_materials(mats: MaterialTable) -> bool noalloc {
+    (mats.transparent_materials[0] | mats.transparent_materials[1] | mats.transparent_materials[2] |
+        mats.transparent_materials[3]) != 0
+}
+
+fn mesh_from_padded(c: Chunk, mats: MaterialTable, emit_quad4: bool, has_transparent: bool,
+    mut scratch: MesherScratch, mut out: MeshOutput) {
+    cull_faces_simd(scratch.pad_occ, scratch.pad_occ, false, mut scratch.face_masks)
+    mesh_culled_faces(c, mats, emit_quad4, mut scratch, mut out.opaque_pass)
+    if has_transparent {
+        cull_faces_simd(scratch.pad_solid, scratch.pad_occ, true, mut scratch.face_masks)
+        mesh_culled_faces(c, mats, emit_quad4, mut scratch, mut out.transparent_pass)
+    }
 }
 
 /// Mesh an isolated single chunk (air outside boundaries) under `bound bytes 0`.
@@ -763,12 +829,17 @@ pub fn mesh_chunk(
     mut scratch: MesherScratch,
     mut out: MeshOutput,
 ) {
-    reset_mesh_output(mut out)
+    reset_mesh_output(mut out.opaque_pass)
+    reset_mesh_output(mut out.transparent_pass)
     if c.homogeneous_mat == HOMO_AIR || c.occ_l2 == 0 {
         return
     }
-    assemble_padded_isolated(c, mut scratch.pad_occ)
-    mesh_from_padded(c, mats, emit_quad4, mut scratch, mut out)
+    let has_transparent = has_transparent_materials(mats)
+    assemble_padded_isolated(c, mats, has_transparent, mut scratch.pad_occ)
+    if has_transparent {
+        assemble_padded_isolated(c, mats, false, mut scratch.pad_solid)
+    }
+    mesh_from_padded(c, mats, emit_quad4, has_transparent, mut scratch, mut out)
 }
 
 /// Mesh a chunk inside a World with exact 26-neighbor boundary culling and AO under `bound bytes 0`.
@@ -780,14 +851,19 @@ pub fn mesh_world_chunk(
     mut scratch: MesherScratch,
     mut out: MeshOutput,
 ) {
-    reset_mesh_output(mut out)
+    reset_mesh_output(mut out.opaque_pass)
+    reset_mesh_output(mut out.transparent_pass)
     if let Some(slot) = world_chunk_slot(w, coord) {
         let c = w.chunks[slot]
         if c.homogeneous_mat == HOMO_AIR || c.occ_l2 == 0 {
             return
         }
         let nb = gather_neighbors(w, coord)
-        assemble_padded_world(c, w, nb, mut scratch.pad_occ)
-        mesh_from_padded(c, mats, emit_quad4, mut scratch, mut out)
+        let has_transparent = has_transparent_materials(mats)
+        assemble_padded_world(c, w, nb, mats, has_transparent, mut scratch.pad_occ)
+        if has_transparent {
+            assemble_padded_world(c, w, nb, mats, false, mut scratch.pad_solid)
+        }
+        mesh_from_padded(c, mats, emit_quad4, has_transparent, mut scratch, mut out)
     }
 }
