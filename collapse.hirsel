@@ -22,6 +22,33 @@ const PHASE_SCAN: u8 = 0
 
 const PHASE_NOTIFY: u8 = 1
 
+const PHASE_FILTER: u8 = 2
+
+const PHASE_SORT: u8 = 3
+
+const PHASE_HASH: u8 = 4
+
+const PHASE_EMIT: u8 = 5
+
+type SortEntry: send {
+    id: u32,
+    key: u64,
+}
+
+type Finalization: send {
+    rows: List[SortEntry],
+    merged: List[SortEntry],
+    cursor: u64,
+    width: u64,
+    left: u64,
+    right: u64,
+    cluster_start: u64,
+    cluster_end: u64,
+    cluster_limit: u64,
+    cluster_id: u32,
+    cluster_emitted: bool,
+}
+
 /// One `(brick, component)` node in the Even-Shiloach support tree.
 pub type SupportNode: key + send + cross {
     chunk_slot: u32,
@@ -49,6 +76,8 @@ pub type CollapseTickResult: key + send + cross {
     detached_components: u32,
     cleared_voxels: u32,
     debris_clusters: u32,
+    work_used: u64,
+    output_full: bool,
 }
 
 /// Preallocated Even-Shiloach structural integrity solver. It owns all of its state, so a
@@ -70,7 +99,7 @@ pub opaque type CollapseSolver: send {
     in_detached: List[u8],
     detached: List[u32],
     comp_bits_scratch: Inline[u64, 32],
-    sort_keys: List[u64],
+    finalize: Finalization,
     cur_level: u64,
     phase: u8,
     notify_node: u32,
@@ -514,7 +543,6 @@ pub fn collapse_solver_new(
     let mut in_detached: List[u8] = list.with_capacity(max_nodes)
     list.fill(mut in_detached, max_nodes, 0)
     let detached: List[u32] = list.with_capacity(max_nodes)
-    let sort_keys: List[u64] = list.with_capacity(max_nodes)
     let total_bucket_elems = (MAX_COLLAPSE_DEPTH + 1) * bucket_cap
     let mut bucket_buf: List[u32] = list.with_capacity(total_bucket_elems)
     list.fill(mut bucket_buf, total_bucket_elems, NO_NODE)
@@ -535,7 +563,19 @@ pub fn collapse_solver_new(
         in_detached: take in_detached,
         detached: take detached,
         comp_bits_scratch: [0; 32],
-        sort_keys: take sort_keys,
+        finalize: Finalization(
+            rows: list.with_capacity(max_nodes),
+            merged: list.with_capacity(max_nodes),
+            cursor: 0,
+            width: 1,
+            left: 0,
+            right: 0,
+            cluster_start: 0,
+            cluster_end: 0,
+            cluster_limit: 1,
+            cluster_id: 0,
+            cluster_emitted: false,
+        ),
         cur_level: 0,
         phase: PHASE_SCAN,
         notify_node: NO_NODE,
@@ -686,6 +726,9 @@ pub fn collapse_notify_brick_carved(
     bz: u64,
     mats: MaterialTable,
 ) -> bool {
+    if solver.phase >= PHASE_FILTER {
+        fail("finish collapse finalization before editing the world")
+    }
     let Some(slot_u) = world_chunk_slot(w, coord) else {
         return false
     }
@@ -771,9 +814,8 @@ pub fn collapse_notify_box_carved(
 // direction spends one unit of `budget`; every state change between units is complete, so
 // returning on an exhausted budget leaves a state the next call resumes exactly.
 // Returns true when no level bucket holds work.
-fn es_maintain(mut s: CollapseSolver, budget: u64) -> bool noalloc {
+fn es_maintain(mut s: CollapseSolver, mut left: u64) -> bool noalloc {
     let max_d_u: u64 = int.widen(s.max_depth)
-    let mut left = budget
     loop {
         if s.phase == PHASE_NOTIFY {
             let v = s.notify_node
@@ -941,56 +983,57 @@ fn node_sort_key(n: SupportNode) -> u64 noalloc {
     (chunk_morton(n.chunk_coord) << 14u64) | (bi_u << 5u64) | ci_u
 }
 
-fn sort_detached_insertion(mut ids: List[u32], mut keys: List[u64]) noalloc {
-    let n = list.len(ids)
-    if n <= 1 {
-        return
+fn smaller(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
     }
-    for i in 1u64 .. n {
-        let k = keys[i]
-        let id = ids[i]
-        let mut j = i
-        while j > 0 && k < keys[j - 1] {
-            keys[j] = keys[j - 1]
-            ids[j] = ids[j - 1]
-            j -= 1
-        }
-        keys[j] = k
-        ids[j] = id
+}
+
+// Stable bottom-up merge. The run offsets can be reconstructed from the
+// output position, so each unit only needs to copy one row.
+fn merge_detached_row(mut f: Finalization) noalloc {
+    let count = list.len(f.rows)
+    let pair = f.cursor / (2 * f.width) * (2 * f.width)
+    let middle = smaller(pair + f.width, count)
+    let end = smaller(pair + 2 * f.width, count)
+    if f.left < middle && (f.right >= end || f.rows[f.left].key <= f.rows[f.right].key) {
+        assert(list.push_within(mut f.merged, f.rows[f.left]))
+        f.left += 1
+    } else {
+        assert(list.push_within(mut f.merged, f.rows[f.right]))
+        f.right += 1
     }
+    f.cursor += 1
+    if f.cursor == count {
+        let merged = replace(mut f.merged, list.new())
+        f.merged = replace(mut f.rows, take merged)
+        list.clear(mut f.merged)
+        f.width *= 2
+        f.cursor = 0
+    }
+    if f.cursor % (2 * f.width) == 0 {
+        f.left = f.cursor
+        f.right = smaller(f.left + f.width, count)
+    }
+}
+
+fn begin_cluster(mut f: Finalization) noalloc {
+    f.cluster_start = f.cursor
+    f.cluster_end = f.cursor + smaller(f.cluster_limit, list.len(f.rows) - f.cursor)
+    f.cluster_id = 0x811C9DC5u32
+    f.cluster_emitted = false
 }
 
 type DetachedEntry: key + send + cross {
     chunk_slot: u32,
     chunk_coord: ChunkCoord,
     brick_idx: u16,
-    bits: u64,
     seq: u16,
 }
 
-fn prepare_detached_count(mut s: CollapseSolver) -> u64 {
-    list.clear(mut s.sort_keys)
-    let mut write_pos: u64 = 0
-    for i in 0u64 .. list.len(s.detached) {
-        let nid = s.detached[i]
-        let nidx: u64 = int.widen(nid)
-        s.in_detached[nidx] = 0
-        let n = s.nodes[nidx]
-        if n.alive && n.level == UNREACHABLE_LEVEL {
-            s.detached[write_pos] = nid
-            let _ = list.push_within(mut s.sort_keys, node_sort_key(n))
-            write_pos += 1
-        }
-    }
-    list.truncate(mut s.detached, write_pos)
-    if write_pos > 1 {
-        sort_detached_insertion(mut s.detached, mut s.sort_keys)
-    }
-    write_pos
-}
-
-fn pop_detached_entry(mut s: CollapseSolver, idx: u64) -> DetachedEntry noalloc {
-    let nid = s.detached[idx]
+fn pop_detached_entry(mut s: CollapseSolver, nid: u32) -> DetachedEntry noalloc {
     let n = s.nodes[int.widen(nid)]
     let seq = s.next_seq
     s.next_seq = int.wrapping_add(s.next_seq, 1)
@@ -1000,7 +1043,6 @@ fn pop_detached_entry(mut s: CollapseSolver, idx: u64) -> DetachedEntry noalloc 
         chunk_slot: n.chunk_slot,
         chunk_coord: n.chunk_coord,
         brick_idx: n.brick_idx,
-        bits: n.bits,
         seq,
     )
 }
@@ -1033,75 +1075,66 @@ fn emit_cleared_mask_cmds(
     }
 }
 
-fn emit_detached_debris(
-    s: CollapseSolver,
-    w: World,
-    cluster_limit: u64,
-    mut out_debris: List[DebrisSpawnCmd],
-) -> u32 noalloc {
-    let count = list.len(s.detached)
-    let output_start = list.len(out_debris)
-    let mut clusters: u32 = 0
-    let mut start: u64 = 0
-    while start < count {
-        let end = if count - start < cluster_limit {
-            count
-        } else {
-            start + cluster_limit
-        }
-        let mut cluster_id = 0x811C9DC5u32
-        for i in start .. end {
-            let key: u32 = int.truncate(s.sort_keys[i])
-            cluster_id = int.wrapping_mul(cluster_id ^ key, 0x01000193u32)
-        }
-        let vel_packed: u16 = int.truncate((end - start) & 0x3Fu64)
-        let cluster_start = list.len(out_debris)
-        for i in start .. end {
-            let node = s.nodes[int.widen(s.detached[i])]
-            let c = w.chunks[int.widen(node.chunk_slot)]
-            if c.homogeneous_mat != HOMO_MIXED {
-                continue
-            }
-            let bi: u64 = int.widen(node.brick_idx)
-            let bx = bi & 7
-            let by = (bi >> 3) & 7
-            let bz = (bi >> 6) & 7
-            let mut mask = chunk_brick_bits(c, bx, by, bz) & node.bits
-            while mask != 0 {
-                let bit: u64 = int.widen(int.trailing_zeros(mask))
-                mask = mask & (mask - 1)
-                let x = (bx << 2) + ((bit >> 2) & 3)
-                let y = (by << 2) + (bit >> 4)
-                let z = (bz << 2) + (bit & 3)
-                let cmd = DebrisSpawnCmd(
-                    cluster_id,
-                    x: int.truncate((node.chunk_coord.x << 5i32) + (int.narrow(x) : i32)),
-                    y: int.truncate((node.chunk_coord.y << 5i32) + (int.narrow(y) : i32)),
-                    z: int.truncate((node.chunk_coord.z << 5i32) + (int.narrow(z) : i32)),
-                    vel_packed,
-                    material_id: chunk_material(c, x, y, z),
-                )
-                if !list.push_within(mut out_debris, cmd) {
-                    list.truncate(mut out_debris, output_start)
-                    fail("collapse debris buffer is too small")
-                }
-            }
-        }
-        if list.len(out_debris) > cluster_start {
-            clusters += 1
-        }
-        start = end
+fn carve_count(before: u64, mask: u64) -> u64 noalloc {
+    if mask == 0 {
+        return 0
     }
-    clusters
+    if before == mask {
+        return 1
+    }
+    let mut count: u64 = 0
+    for byte_idx in 0u64 .. 8u64 {
+        if ((mask >> (byte_idx << 3)) & 0xFFu64) != 0 {
+            count += 1
+        }
+    }
+    count
 }
 
-/// Run one deterministic Even-Shiloach maintenance tick that spends at most `work_budget` units
-/// (one per bucket decision or notified face direction) and resumes where the last tick stopped.
-/// When converged, clears all truly unsupported `(brick, component)` voxels from `World`
-/// and appends deterministic carve commands and one debris command per cleared voxel.
-/// Debris commands are grouped by up to `max_cluster_bricks` components per cluster.
-/// The caller must preallocate room for the commands. If the debris buffer lacks room,
-/// the step fails before clearing any voxels. Runs with zero heap allocations.
+fn emit_component_debris(
+    c: Chunk,
+    node: SupportNode,
+    bits: u64,
+    cluster_id: u32,
+    vel_packed: u16,
+    mut out_debris: List[DebrisSpawnCmd],
+) noalloc {
+    let bi: u64 = int.widen(node.brick_idx)
+    let mut mask = bits
+    while mask != 0 {
+        let bit: u64 = int.widen(int.trailing_zeros(mask))
+        mask = mask & (mask - 1)
+        let x = ((bi & 7) << 2) + ((bit >> 2) & 3)
+        let y = (((bi >> 3) & 7) << 2) + (bit >> 4)
+        let z = ((bi >> 6) << 2) + (bit & 3)
+        let cmd = DebrisSpawnCmd(
+            cluster_id,
+            x: int.truncate((node.chunk_coord.x << 5i32) + (int.narrow(x) : i32)),
+            y: int.truncate((node.chunk_coord.y << 5i32) + (int.narrow(y) : i32)),
+            z: int.truncate((node.chunk_coord.z << 5i32) + (int.narrow(z) : i32)),
+            vel_packed,
+            material_id: chunk_material(c, x, y, z),
+        )
+        assert(list.push_within(mut out_debris, cmd))
+    }
+}
+
+/// Advances support and finalization within one shared work budget. One unit
+/// scans a support bucket entry, notifies one face, filters one detached
+/// candidate, copies one merge row, hashes one cluster member, or services one
+/// component (at most 64 debris commands and eight carve commands).
+///
+/// Finalization starts after the support queue drains. Keep the same world and
+/// cluster limit until convergence and finish finalization before editing
+/// terrain or notifying the solver. Reads and derived chunk updates may
+/// observe the completed prefix. Each call appends commands for its own
+/// completed components and reports their counts. A cluster is counted on the
+/// call that emits its first debris command and can span subsequent calls.
+///
+/// If either output lacks space for the next component, output_full is true.
+/// That component remains untouched. Drain the output lists or provide larger
+/// ones and resume. Outputs need not be the same lists on successive calls.
+/// Runs without heap allocation.
 pub fn collapse_step(
     mut solver: CollapseSolver,
     mut w: World,
@@ -1110,50 +1143,119 @@ pub fn collapse_step(
     mut out_carves: List[VoxelCarveCmd],
     mut out_debris: List[DebrisSpawnCmd],
 ) -> CollapseTickResult {
-    if !es_maintain(mut solver, work_budget) {
-        return CollapseTickResult(
-            converged: false,
-            suspended: true,
-            detached_components: 0,
-            cleared_voxels: 0,
-            debris_clusters: 0,
-        )
-    }
-    let write_pos = prepare_detached_count(mut solver)
-    if write_pos == 0 {
-        return CollapseTickResult(
-            converged: true,
-            suspended: false,
-            detached_components: 0,
-            cleared_voxels: 0,
-            debris_clusters: 0,
-        )
-    }
-    let cluster_limit: u64 = if max_cluster_bricks == 0u32 {
-        1u64
-    } else {
-        int.widen(max_cluster_bricks)
-    }
-    let debris_clusters = emit_detached_debris(solver, w, cluster_limit, mut out_debris)
-    let mut cleared_voxels: u32 = 0
-    for i in 0u64 .. write_pos {
-        let entry = pop_detached_entry(mut solver, i)
-        let cslot: u64 = int.widen(entry.chunk_slot)
-        if w.chunks[cslot].homogeneous_mat == HOMO_MIXED {
-            let bi: u64 = int.widen(entry.brick_idx)
-            let before = chunk_brick_bits(w.chunks[cslot], bi & 7, (bi >> 3) & 7, (bi >> 6) & 7)
-            let cleared_mask = before & entry.bits
-            cleared_voxels += clear_brick_mask_chunk(mut w.chunks[cslot], entry.brick_idx,
-                cleared_mask)
-            emit_cleared_mask_cmds(entry, cleared_mask, before == cleared_mask, mut out_carves)
+    let mut left = work_budget
+    let mut res = CollapseTickResult(
+        converged: false,
+        suspended: true,
+        detached_components: 0,
+        cleared_voxels: 0,
+        debris_clusters: 0,
+        work_used: 0,
+        output_full: false,
+    )
+    if solver.phase < PHASE_FILTER {
+        if !es_maintain(mut solver, mut left) {
+            res.work_used = work_budget - left
+            return res
+        }
+        solver.phase = PHASE_FILTER
+        solver.finalize.cursor = 0
+        solver.finalize.width = 1
+        solver.finalize.cluster_limit = if max_cluster_bricks == 0u32 {
+            1u64
+        } else {
+            int.widen(max_cluster_bricks)
         }
     }
-    list.clear(mut solver.detached)
-    CollapseTickResult(
-        converged: true,
-        suspended: false,
-        detached_components: int.truncate(write_pos),
-        cleared_voxels,
-        debris_clusters,
-    )
+    loop {
+        let i = solver.finalize.cursor
+        let count = list.len(solver.finalize.rows)
+        if solver.phase == PHASE_FILTER && i == list.len(solver.detached) {
+            list.clear(mut solver.detached)
+            solver.finalize.cursor = 0
+            solver.finalize.left = 0
+            solver.finalize.right = smaller(1, count)
+            solver.phase = PHASE_SORT
+            continue
+        }
+        if solver.phase == PHASE_SORT && solver.finalize.width >= count {
+            begin_cluster(mut solver.finalize)
+            solver.phase = PHASE_HASH
+            continue
+        }
+        if solver.phase == PHASE_HASH && i == solver.finalize.cluster_end {
+            solver.finalize.cursor = solver.finalize.cluster_start
+            solver.phase = PHASE_EMIT
+            continue
+        }
+        if solver.phase == PHASE_EMIT && i == solver.finalize.cluster_end {
+            if i == count {
+                list.clear(mut solver.finalize.rows)
+                solver.phase = PHASE_SCAN
+                res.converged = true
+                res.suspended = false
+                break
+            }
+            begin_cluster(mut solver.finalize)
+            solver.phase = PHASE_HASH
+            continue
+        }
+        if left == 0 {
+            break
+        }
+        left -= 1
+        if solver.phase == PHASE_FILTER {
+            let id = solver.detached[i]
+            let index: u64 = int.widen(id)
+            solver.in_detached[index] = 0
+            let node = solver.nodes[index]
+            if node.alive && node.level == UNREACHABLE_LEVEL {
+                assert(list.push_within(mut solver.finalize.rows,
+                    SortEntry(id, key: node_sort_key(node))))
+            }
+            solver.finalize.cursor += 1
+        } else if solver.phase == PHASE_SORT {
+            merge_detached_row(mut solver.finalize)
+        } else if solver.phase == PHASE_HASH {
+            let key: u32 = int.truncate(solver.finalize.rows[i].key)
+            solver.finalize.cluster_id = int.wrapping_mul(solver.finalize.cluster_id ^ key,
+                0x01000193u32)
+            solver.finalize.cursor += 1
+        } else {
+            let id = solver.finalize.rows[i].id
+            let node = solver.nodes[int.widen(id)]
+            let slot: u64 = int.widen(node.chunk_slot)
+            let bi: u64 = int.widen(node.brick_idx)
+            let before = if w.chunks[slot].homogeneous_mat == HOMO_MIXED {
+                chunk_brick_bits(w.chunks[slot], bi & 7, (bi >> 3) & 7, bi >> 6)
+            } else {
+                0u64
+            }
+            let bits = before & node.bits
+            let debris: u64 = int.widen(int.count_ones(bits))
+            if debris > list.capacity(out_debris) - list.len(out_debris) || carve_count(before,
+                bits) > list.capacity(out_carves) - list.len(out_carves) {
+                res.output_full = true
+                break
+            }
+            let entry = pop_detached_entry(mut solver, id)
+            if bits != 0 {
+                let vel: u16 = int.truncate((solver.finalize.cluster_end -
+                    solver.finalize.cluster_start) & 0x3Fu64)
+                emit_component_debris(w.chunks[slot], node, bits, solver.finalize.cluster_id, vel,
+                    mut out_debris)
+                if !solver.finalize.cluster_emitted {
+                    solver.finalize.cluster_emitted = true
+                    res.debris_clusters += 1
+                }
+                res.cleared_voxels += clear_brick_mask_chunk(mut w.chunks[slot], entry.brick_idx,
+                    bits)
+                emit_cleared_mask_cmds(entry, bits, before == bits, mut out_carves)
+            }
+            res.detached_components += 1
+            solver.finalize.cursor += 1
+        }
+    }
+    res.work_used = work_budget - left
+    res
 }

@@ -1870,3 +1870,86 @@ type SendableSolverHolder: send {
     solver: CollapseSolver,
     world: World,
 }
+
+fn detached_plate() -> World {
+    let mut w = world_new()
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+    let _ = world_set_voxel(mut w, 0, 0, 0, TEST_MAT_GROUND)
+    for x in 0i32 .. 32i32 {
+        for z in 0i32 .. 32i32 {
+            for y in 4i32 .. 8i32 {
+                let mat = if (x + y + z) % 2i32 == 0i32 {
+                    TEST_MAT_TIMBER
+                } else {
+                    TEST_MAT_STONE
+                }
+                let _ = world_set_voxel(mut w, x, y, z, mat)
+            }
+        }
+    }
+    w
+}
+
+@test
+fn a2_large_detached_plate_budget_and_order() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut slow = detached_plate()
+    let mut fast = detached_plate()
+    let mut s = collapse_solver_new(slow, 0, 32u16, 512, 512, mats)
+    let mut f = collapse_solver_new(fast, 0, 32u16, 512, 512, mats)
+    let mut expected_carves: List[VoxelCarveCmd] = list.with_capacity(64)
+    let mut expected_debris: List[DebrisSpawnCmd] = list.with_capacity(4096)
+    let all = collapse_step(mut f, mut fast, 20000, 17u32, mut expected_carves, mut expected_debris)
+    assert(all.converged && all.detached_components == 64u32 && all.cleared_voxels == 4096u32)
+    assert(all.debris_clusters == 4u32)
+    let mut carves: List[VoxelCarveCmd] = list.with_capacity(1)
+    let mut debris: List[DebrisSpawnCmd] = list.with_capacity(64)
+    let mut next_carve: u64 = 0
+    let mut next_debris: u64 = 0
+    let mut clusters: u32 = 0
+    let mut calls: u64 = 0
+    let mut work: u64 = 0
+    let mut capacity_stops: u64 = 0
+    loop {
+        calls += 1
+        assert(calls <= 1000)
+        let res = collapse_step(mut s, mut slow, 3, 17u32, mut carves, mut debris)
+        assert(res.work_used <= 3 && res.suspended != res.converged)
+        assert(int.widen(res.detached_components) == list.len(carves))
+        assert(int.widen(res.cleared_voxels) == list.len(debris))
+        work += res.work_used
+        clusters += res.debris_clusters
+        if res.output_full {
+            capacity_stops += 1
+        }
+        for c in carves {
+            assert(c == expected_carves[next_carve])
+            next_carve += 1
+        }
+        for d in debris {
+            assert(d == expected_debris[next_debris])
+            next_debris += 1
+        }
+        list.clear(mut carves)
+        list.clear(mut debris)
+        if res.converged {
+            break
+        }
+    }
+    assert(capacity_stops > 0 && work == all.work_used + capacity_stops)
+    assert(next_carve == 64 && next_debris == 4096 && clusters == all.debris_clusters)
+    for i in 0u64 .. 64u64 {
+        assert(expected_carves[i] == make_brick_clear_cmd(0, 0, 0, int.truncate(8 + (i / 8) * 64 +
+            i % 8), int.truncate(i)))
+    }
+    for x in 0i32 .. 32i32 {
+        for y in 0i32 .. 32i32 {
+            for z in 0i32 .. 32i32 {
+                assert(world_material(slow, x, y, z) == world_material(fast, x, y, z))
+                assert(world_is_solid(slow, x, y, z) == (x == 0 && y == 0 && z == 0))
+            }
+        }
+    }
+    assert(slow.chunks[0].rev == fast.chunks[0].rev)
+    Ok(())
+}
