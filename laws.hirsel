@@ -2160,3 +2160,39 @@ fn a2_debris_occurrence_exhaustion_precedes_world_mutation() -> Result[(), ()] {
     }
     Ok(())
 }
+
+/// Refusal preserves the terrain and output lists across repeated attempts.
+@test
+fn a2_support_capacity_precedes_terrain_mutation() -> Result[(), ()] {
+    let mats = test_materials()
+    for (node_cap, bucket_cap) in [(32u64, 0u64), (32u64, 1u64), (2u64, 32u64)] {
+        let mut w = world_new()
+        add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+        for x in [2i32, 10i32] {
+            let _ = world_set_voxel(mut w, x, 7, 2, TEST_MAT_GROUND)
+            let _ = world_set_voxel(mut w, x, 8, 2, TEST_MAT_STONE)
+        }
+        let _ = world_set_voxel(mut w, 18, 12, 2, TEST_MAT_STONE)
+        let rev = w.chunks[0].rev
+        let mut s = collapse_solver_new(w, 7, 24u16, node_cap, bucket_cap, mats)
+        let mut carves: List[VoxelCarveCmd] = list.with_capacity(16)
+        let mut debris: List[DebrisSpawnCmd] = list.with_capacity(16)
+        for budget in [1000u64, 0u64, 1000u64] {
+            let step = collapse_step(mut s, mut w, budget, 8u32, mut carves, mut debris)
+            assert(step.support_capacity_exhausted && !step.converged && !step.output_full)
+            assert(step.cleared_voxels == 0)
+            assert(w.chunks[0].rev == rev && list.len(carves) == 0 && list.len(debris) == 0)
+            assert(world_material(w, 2, 8, 2) == TEST_MAT_STONE)
+            assert(world_material(w, 10, 8, 2) == TEST_MAT_STONE)
+            assert(world_material(w, 18, 12, 2) == TEST_MAT_STONE)
+        }
+        let mut rebuilt = collapse_solver_new(w, 7, 24u16, 32, 2, mats)
+        let step = collapse_step(mut rebuilt, mut w, 1000, 8u32, mut carves, mut debris)
+        assert(step.converged && !step.support_capacity_exhausted && step.cleared_voxels == 1)
+        assert(world_material(w, 2, 8, 2) == TEST_MAT_STONE)
+        assert(world_material(w, 10, 8, 2) == TEST_MAT_STONE)
+        assert(world_material(w, 18, 12, 2) == MAT_AIR)
+        assert(list.len(carves) == 1 && list.len(debris) == 1)
+    }
+    Ok(())
+}

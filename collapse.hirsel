@@ -91,6 +91,7 @@ pub type CollapseTickResult: key + send + cross {
     work_used: u64,
     output_full: bool,
     occurrence_exhausted: bool,
+    support_capacity_exhausted: bool,
 }
 
 /// Preallocated Even-Shiloach structural integrity solver. It owns all of its state, so a
@@ -109,6 +110,7 @@ pub opaque type CollapseSolver: send {
     bucket_tail: Inline[u64, 65],
     bucket_len: Inline[u64, 65],
     in_queue: List[u8],
+    support_capacity_exhausted: bool,
     in_detached: List[u8],
     detached: List[u32],
     comp_bits_scratch: Inline[u64, 32],
@@ -246,6 +248,7 @@ fn alloc_node_within(mut s: CollapseSolver, node: SupportNode) -> u32 noalloc {
         return id
     }
     if list.len(s.nodes) >= list.capacity(s.nodes) {
+        s.support_capacity_exhausted = true
         return NO_NODE
     }
     let id: u32 = int.truncate(list.len(s.nodes))
@@ -274,7 +277,11 @@ fn bucket_push(mut s: CollapseSolver, lvl: u64, node_id: u32) noalloc {
         return
     }
     let nidx: u64 = int.widen(node_id)
-    if s.in_queue[nidx] != 0 || s.bucket_len[lvl] >= s.bucket_cap {
+    if s.in_queue[nidx] != 0 {
+        return
+    }
+    if s.bucket_len[lvl] >= s.bucket_cap {
+        s.support_capacity_exhausted = true
         return
     }
     let tail = s.bucket_tail[lvl]
@@ -319,7 +326,9 @@ fn mark_detached(mut s: CollapseSolver, node_id: u32) noalloc {
     let idx: u64 = int.widen(node_id)
     if s.in_detached[idx] == 0 {
         s.in_detached[idx] = 1
-        let _ = list.push_within(mut s.detached, node_id)
+        if !list.push_within(mut s.detached, node_id) {
+            s.support_capacity_exhausted = true
+        }
     }
 }
 
@@ -574,6 +583,7 @@ pub fn collapse_solver_new(
         bucket_tail: [0; 65],
         bucket_len: [0; 65],
         in_queue: take in_queue,
+        support_capacity_exhausted: false,
         in_detached: take in_detached,
         detached: take detached,
         comp_bits_scratch: [0; 32],
@@ -832,6 +842,9 @@ pub fn collapse_notify_box_carved(
 fn es_maintain(mut s: CollapseSolver, mut left: u64) -> bool noalloc {
     let max_d_u: u64 = int.widen(s.max_depth)
     loop {
+        if s.support_capacity_exhausted {
+            return false
+        }
         if s.phase == PHASE_NOTIFY {
             let v = s.notify_node
             let vnode = s.nodes[int.widen(v)]
@@ -1155,6 +1168,9 @@ fn emit_component_debris(
 /// If the solver cannot assign an occurrence to every group in this pass,
 /// occurrence_exhausted is true before any terrain or output mutation in the
 /// pass. Replace the solver and start a new occurrence namespace to proceed.
+/// If the support nodes or queues ran out of space, support_capacity_exhausted
+/// is true and the pass makes no terrain or output mutation. Rebuild the solver
+/// over the current world with a larger capacity to resume.
 /// Runs without heap allocation.
 pub fn collapse_step(
     mut solver: CollapseSolver,
@@ -1174,9 +1190,12 @@ pub fn collapse_step(
         work_used: 0,
         output_full: false,
         occurrence_exhausted: false,
+        support_capacity_exhausted: false,
     )
     if solver.phase < PHASE_FILTER {
-        if !es_maintain(mut solver, mut left) {
+        let drained = es_maintain(mut solver, mut left)
+        if !drained || solver.support_capacity_exhausted {
+            res.support_capacity_exhausted = solver.support_capacity_exhausted
             res.work_used = work_budget - left
             return res
         }
