@@ -10,10 +10,18 @@ Deterministic, zero-allocation destructible `32³` voxel engine in pure Hirsel.
 - `queue.hirsel`: Per-chunk monotonic revision tracking, urgent/normal dual remesh queues, in-flight deduplication with redirty, and selective boundary neighbor propagation.
 - `dda.hirsel`: Hierarchical Amanatides–Woo DDA with octant mirroring, bit-count skips, exact 128-bit rational tie-breaking, OR-pyramid skipping, and A1 AND-pyramid early-out.
 - `air.hirsel`: A3 15-bit face-pair air connectivity via Kogge–Stone Z-column word-parallel flood, plus Tom Crawley's chunk visibility traversal BFS.
-- `collapse.hirsel`: A2 bounded-depth Even–Shiloach brick support tree on `(brick, component)` pairs with 16-bit face-pattern intersection, a solver-counted work budget per `collapse_step` that suspends and resumes exactly, plain owned (`send`) solver state, and exact carve command emission (a whole-brick clear only when the brick empties, masked brick clears otherwise). Collapse emits one debris command per cleared voxel, sharing an ID within each cluster.
+- `collapse.hirsel`: A2 bounded-depth Even–Shiloach brick support tree on `(brick, component)` pairs with 16-bit face-pattern intersection, a solver-counted work budget per `collapse_step` that suspends and resumes exactly, plain owned (`send`) solver state, and exact carve command emission (a whole-brick clear only when the brick empties, masked brick clears otherwise). Collapse emits one debris command per cleared voxel.
 - `audio.hirsel`: A8 reverb probes (12–16 rays: mean hit distance and sky-escape fraction) and per-source material-weighted occlusion thickness reading only `L0` or the `AND` pyramid.
 - `wire.hirsel`: 12-byte header + XOR-delta RLE + Raw Flate (level 1) chunk replication with fused zero-allocation RLE decode.
 - `voxel.hirsel`: Top-level package helpers and deterministic SHA-256 state hashing.
+
+## Servicing structural collapse
+
+`collapse_step` can suspend while maintaining support or while finalizing detached components. Both phases report `suspended = true`. During support maintenance, carve notifications are legal. During finalization, finish the active pass before changing terrain occupancy or materials or calling `collapse_notify_brick_carved` or `collapse_notify_box_carved`. Finalization can suspend before it produces output, so an empty call also leaves the phase ambiguous.
+
+When driving the solver through `CollapseTickResult`, defer terrain edits and notifications on any suspension until a call reports `converged = true`. Keep the same world and cluster limit while resuming, and drain each call's carve and debris outputs in order. If `output_full` is true, the next component is untouched. Resume with enough space for its whole output.
+
+`DebrisSpawnCmd.cluster_id` is a deterministic 32-bit hash of a group of ordered detached components. All debris commands in that group share the hash, including across calls. Distinct groups can share the same hash within one pass. Use the hash as a repeatable label. Use ordered occurrences for identity, deduplication, or spawn accounting. A change in the hash alone cannot recover exact group boundaries. `CollapseTickResult.debris_clusters` counts group occurrences on the call that emits their first debris command, so sum it across calls for a pass total.
 
 ## Verification Laws
 
