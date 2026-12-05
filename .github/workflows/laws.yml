@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '15 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -14,19 +16,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-
   laws:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: macos-26
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@main
+    with:
+      arches: '["x86_64","aarch64"]'
+
+  darwin:
+    # Darwin keeps its own source-pinned toolchain until a qualified release ships a Darwin asset (G-49).
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -35,11 +32,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/hirsel
-          key: hirsel-${{ matrix.target }}-${{ hashFiles('HIRSEL-PIN') }}
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-        if: runner.os == 'Linux'
+          key: hirsel-aarch64-apple-darwin-${{ hashFiles('HIRSEL-PIN') }}
       - name: Install the pinned Hirsel toolchain
-        if: runner.os == 'macOS'
         run: bash tools/install-hirsel
       - name: Check the format, the package and its authority
         run: |
@@ -47,7 +41,5 @@ jobs:
           hirsel fetch . --locked
           hirsel check . --frozen
           hirsel audit . --frozen
-      - name: Run the package laws on Cranelift (including V1 cross-arch determinism)
-        run: hirsel test . --locked --rerun --backend cranelift --test-timeout 300 -j 2
       - name: Run the package laws on LLVM (including V1 cross-arch determinism)
         run: hirsel test . --locked --rerun --backend llvm --test-timeout 300 -j 2
