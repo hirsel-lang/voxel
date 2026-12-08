@@ -154,7 +154,7 @@ pub fn encode_chunk_wire(
     list.push(mut out_wire, flags)
     list.push(mut out_wire, HOMO_MIXED)
     encode_chunk_rle(c, use_base, base, mut rle_scratch)
-    std.flate.encode(mut out_wire, Raw, rle_scratch, 1u8)
+    std.flate.encode(mut out_wire, Raw, rle_scratch, option.unwrap(std.flate.checked_level(1)))
 }
 
 /// Parse the 12-byte ChunkWireHeader from `wire_data`.
