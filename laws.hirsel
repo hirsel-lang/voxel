@@ -93,15 +93,7 @@ fn oracle_bit(c: Chunk, w: World, oracle: MeshOracle, x: i32, y: i32, z: i32) ->
 // AO key per Quad8 corner, read off the corner table: corner k sits at local
 // (u, v) with u = w for k in {1, 2} and v = h for k in {2, 3}; (U, V) is the world step of local
 // u and v for the face, mirrored on -Y (v) and on -X and -Z (u).
-fn oracle_face_ao(
-    c: Chunk,
-    w: World,
-    oracle: MeshOracle,
-    x: i32,
-    y: i32,
-    z: i32,
-    dir: u8,
-) -> u8 {
+fn oracle_face_ao(c: Chunk, w: World, oracle: MeshOracle, x: i32, y: i32, z: i32, dir: u8) -> u8 {
     let mut ax = x
     let mut ay = y
     let mut az = z
@@ -150,8 +142,14 @@ fn oracle_face_ao(
         }
         let side1 = oracle_bit(c, w, oracle, ax + su * ux, ay + su * uy, az + su * uz)
         let side2 = oracle_bit(c, w, oracle, ax + sv * vx, ay + sv * vy, az + sv * vz)
-        let diagonal = oracle_bit(c, w, oracle, ax + su * ux + sv * vx, ay + su * uy + sv * vy, az +
-            su * uz + sv * vz)
+        let diagonal = oracle_bit(
+            c,
+            w,
+            oracle,
+            ax + su * ux + sv * vx,
+            ay + su * uy + sv * vy,
+            az + su * uz + sv * vz,
+        )
         key = key | (oracle_corner_ao(side1, side2, diagonal) << (int.truncate(k * 2) : u8))
     }
     key
@@ -178,14 +176,10 @@ fn verify_mesh_against_oracle(
     list.fill(mut expected, 6144, 0)
     let mut raster: List[u32] = list.with_capacity(6144)
     list.fill(mut raster, 6144, 0)
-    let directions: Inline[(i32, i32, i32), 6] = [
-        (0, 1, 0),
-        (0, -1, 0),
-        (1, 0, 0),
-        (-1, 0, 0),
-        (0, 0, 1),
-        (0, 0, -1),
-    ]
+    let directions: Inline[
+        (i32, i32, i32),
+        6,
+    ] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
     let mut min: Inline[u8, 18] = [32; 18]
     let mut max: Inline[u8, 18] = [0; 18]
     for y in 0u64 .. 32u64 {
@@ -334,8 +328,12 @@ fn verify_mesh_against_oracle(
     }
 }
 
-fn verify_world_mesh_against_oracle(w: World, coord: ChunkCoord, transparent_ids: Inline[u8, 2],
-    out: MeshOutput) {
+fn verify_world_mesh_against_oracle(
+    w: World,
+    coord: ChunkCoord,
+    transparent_ids: Inline[u8, 2],
+    out: MeshOutput,
+) {
     let slot = option.unwrap(world_chunk_slot(w, coord))
     let mut copy_c = chunk_mixed_empty()
     let mut rle: Bytes = list.with_capacity(65536)
@@ -500,14 +498,10 @@ fn oracle_ground_bfs(
         let xy = cur / sz
         let x = xy % sx
         let y = xy / sx
-        let dirs: Inline[(i32, i32, i32), 6] = [
-            (1, 0, 0),
-            (-1, 0, 0),
-            (0, 1, 0),
-            (0, -1, 0),
-            (0, 0, 1),
-            (0, 0, -1),
-        ]
+        let dirs: Inline[
+            (i32, i32, i32),
+            6,
+        ] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
         for di in 0u64 .. 6u64 {
             let (dx, dy, dz) = dirs[di]
             let nx_i: i32 = (int.narrow(x) : i32) + dx
@@ -662,8 +656,11 @@ fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_
                 let is_roof = y == height - 1
                 let is_mid_floor = y == height / 2
                 if on_edge || is_roof || is_mid_floor {
-                    let is_window = !is_roof && !is_mid_floor && y >= 3 && y <= 5 && (wx == ox +
-                        width / 2 || wz == oz + width / 2)
+                    let is_window = !is_roof
+                        && !is_mid_floor
+                        && y >= 3
+                        && y <= 5
+                        && (wx == ox + width / 2 || wz == oz + width / 2)
                     if !is_window {
                         let _ = world_set_voxel(mut w, wx, y, wz, mat_wall)
                     }
@@ -705,12 +702,15 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
     let mut base_c0 = chunk_mixed_empty()
     let mut tmp_rle: Bytes = list.with_capacity(65536)
     encode_chunk_rle(w.chunks[0], false, dummy, mut tmp_rle)
-    let _ = result.unwrap(
-        decode_chunk_rle_into(tmp_rle, 0, list.len(tmp_rle), false, dummy, mut base_c0))
+    let _ = result
+        .unwrap(decode_chunk_rle_into(tmp_rle, 0, list.len(tmp_rle), false, dummy, mut base_c0))
     let mut solver = collapse_solver_new(w, 0, 32u16, 16384, 2048, mats)
     let mut q = remesh_queue_new()
     let mut h = std.sha256.start()
-    let cmds: Inline[VoxelCarveCmd, 6] = [
+    let cmds: Inline[
+        VoxelCarveCmd,
+        6,
+    ] = [
         make_sphere_carve_cmd(10, 4, 4, 3, 1),
         make_box_carve_cmd(24, 1, 6, 12, 2, 12, 2),
         make_sphere_carve_cmd(15, 3, 30, 4, 3),
@@ -728,8 +728,17 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
         let cz: i32 = int.widen(cmd.z)
         if cmd.op == CMD_SPHERE_CARVE {
             let r: i32 = int.widen(cmd.param)
-            collapse_notify_box_carved(mut solver, w, cx - r, cy - r, cz - r, cx + r + 1, cy + r +
-                1, cz + r + 1, mats)
+            collapse_notify_box_carved(
+                mut solver,
+                w,
+                cx - r,
+                cy - r,
+                cz - r,
+                cx + r + 1,
+                cy + r + 1,
+                cz + r + 1,
+                mats,
+            )
         } else if cmd.op == CMD_BOX_CARVE {
             let dx: i32 = int.widen(cmd.param)
             let dy: i32 = int.widen(cmd.flags & 0xFFu16)
@@ -822,8 +831,14 @@ fn v1_cross_arch_determinism() -> Result[(), ()] {
     hash_u32_le(mut h, occ.solid_voxels)
     hash_u64_le(mut h, occ.weighted_thickness_fp)
     let mut wire_buf: Bytes = list.with_capacity(32768)
-    encode_chunk_wire(ChunkCoord(x: 0, y: 0, z: 0), w.chunks[0], true, base_c0, mut tmp_rle,
-        mut wire_buf)
+    encode_chunk_wire(
+        ChunkCoord(x: 0, y: 0, z: 0),
+        w.chunks[0],
+        true,
+        base_c0,
+        mut tmp_rle,
+        mut wire_buf,
+    )
     let mut decoded_c0 = chunk_mixed_empty()
     let _ = result.unwrap(decode_chunk_wire_into(wire_buf, base_c0, mut tmp_rle, mut decoded_c0))
     let _ = update_chunk_air_vis(mut decoded_c0, mut air_scratch)
@@ -877,32 +892,10 @@ fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
     let mut mscratch = mesher_scratch_new()
     let mut mout = mesh_output_new(64, 0)
     // Neighbour (x, y, z) per placement.
-    let nbr: Inline[u64, 24] = [
-        6,
-        6,
-        6,
-        4,
-        6,
-        6,
-        6,
-        4,
-        6,
-        4,
-        4,
-        6,
-        6,
-        6,
-        4,
-        4,
-        6,
-        4,
-        6,
-        4,
-        4,
-        4,
-        4,
-        4,
-    ]
+    let nbr: Inline[
+        u64,
+        24,
+    ] = [6, 6, 6, 4, 6, 6, 6, 4, 6, 4, 4, 6, 6, 6, 4, 4, 6, 4, 6, 4, 4, 4, 4, 4]
     // Hit corner per (placement, dir) for dirs +Y, -Y, +X, -X, +Z, -Z; 4 = no corner hit.
     let hit_corner: Inline[u8, 48] = [
         2,
@@ -1005,8 +998,11 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
         }
     }
     mesh_chunk(chk, mats, true, mut mscratch, mut mout)
-    let isolated = MeshOracle(use_world: false, coord: ChunkCoord(x: 0, y: 0, z: 0),
-        transparent_ids: [0, 0])
+    let isolated = MeshOracle(
+        use_world: false,
+        coord: ChunkCoord(x: 0, y: 0, z: 0),
+        transparent_ids: [0, 0],
+    )
     verify_mesh_against_oracle(chk, empty_w, isolated, Opaque, mout.opaque_pass)
     // Case 2: Hollow sphere + blast craters + multiple materials & damage tiers.
     let mut crater = chunk_mixed_empty()
@@ -1070,19 +1066,64 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let mut rng: u64 = 0x0123456789ABCDEFu64
     let mut hier_steps: u64 = 0
     let mut brute_steps: u64 = 0
-    let edge_rays: Inline[RayFp, 6] = [
-        RayFp(ox: 0 * FP_ONE + FP_HALF, oy: 0 * FP_ONE + FP_HALF, oz: 0 * FP_ONE + FP_HALF,
-            dx: FP_ONE, dy: FP_ONE, dz: FP_ONE, max_t_fp: 100u64 * 65536u64),
-        RayFp(ox: 60 * FP_ONE + FP_HALF, oy: 60 * FP_ONE + FP_HALF, oz: 60 * FP_ONE + FP_HALF,
-            dx: -FP_ONE, dy: -FP_ONE, dz: -FP_ONE, max_t_fp: 100u64 * 65536u64),
-        RayFp(ox: 2 * FP_ONE, oy: 32 * FP_ONE, oz: 32 * FP_ONE, dx: FP_ONE, dy: 0, dz: 0,
-            max_t_fp: 80u64 * 65536u64),
-        RayFp(ox: 62 * FP_ONE, oy: 32 * FP_ONE, oz: 32 * FP_ONE, dx: -FP_ONE, dy: 0, dz: 0,
-            max_t_fp: 80u64 * 65536u64),
-        RayFp(ox: 20 * FP_ONE + FP_HALF, oy: 20 * FP_ONE + FP_HALF, oz: 20 * FP_ONE + FP_HALF,
-            dx: FP_ONE, dy: 0, dz: 0, max_t_fp: 40u64 * 65536u64),
-        RayFp(ox: 5 * FP_ONE + FP_HALF, oy: 55 * FP_ONE + FP_HALF, oz: 5 * FP_ONE + FP_HALF,
-            dx: FP_ONE, dy: -FP_ONE, dz: FP_ONE, max_t_fp: 100u64 * 65536u64),
+    let edge_rays: Inline[
+        RayFp,
+        6,
+    ] = [
+        RayFp(
+            ox: 0 * FP_ONE + FP_HALF,
+            oy: 0 * FP_ONE + FP_HALF,
+            oz: 0 * FP_ONE + FP_HALF,
+            dx: FP_ONE,
+            dy: FP_ONE,
+            dz: FP_ONE,
+            max_t_fp: 100u64 * 65536u64,
+        ),
+        RayFp(
+            ox: 60 * FP_ONE + FP_HALF,
+            oy: 60 * FP_ONE + FP_HALF,
+            oz: 60 * FP_ONE + FP_HALF,
+            dx: -FP_ONE,
+            dy: -FP_ONE,
+            dz: -FP_ONE,
+            max_t_fp: 100u64 * 65536u64,
+        ),
+        RayFp(
+            ox: 2 * FP_ONE,
+            oy: 32 * FP_ONE,
+            oz: 32 * FP_ONE,
+            dx: FP_ONE,
+            dy: 0,
+            dz: 0,
+            max_t_fp: 80u64 * 65536u64,
+        ),
+        RayFp(
+            ox: 62 * FP_ONE,
+            oy: 32 * FP_ONE,
+            oz: 32 * FP_ONE,
+            dx: -FP_ONE,
+            dy: 0,
+            dz: 0,
+            max_t_fp: 80u64 * 65536u64,
+        ),
+        RayFp(
+            ox: 20 * FP_ONE + FP_HALF,
+            oy: 20 * FP_ONE + FP_HALF,
+            oz: 20 * FP_ONE + FP_HALF,
+            dx: FP_ONE,
+            dy: 0,
+            dz: 0,
+            max_t_fp: 40u64 * 65536u64,
+        ),
+        RayFp(
+            ox: 5 * FP_ONE + FP_HALF,
+            oy: 55 * FP_ONE + FP_HALF,
+            oz: 5 * FP_ONE + FP_HALF,
+            dx: FP_ONE,
+            dy: -FP_ONE,
+            dz: FP_ONE,
+            max_t_fp: 100u64 * 65536u64,
+        ),
     ]
     for ri in 0u64 .. 6u64 {
         let ray = edge_rays[ri]
@@ -1095,12 +1136,12 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     for _ in 0u64 .. 1000u64 {
         let r0 = prng_next(mut rng)
         let r1 = prng_next(mut rng)
-        let ox: i64 = ((int.narrow(r0 & 127u64) : i64) - 16i64) * FP_ONE + (int.narrow((r0 >>
-            7u64) & 65535u64) : i64)
-        let oy: i64 = ((int.narrow((r0 >> 23u64) & 127u64) : i64) - 16i64) * FP_ONE + (int.narrow(
-            (r0 >> 30u64) & 65535u64) : i64)
-        let oz: i64 = ((int.narrow((r0 >> 46u64) & 127u64) : i64) - 16i64) * FP_ONE + (int.narrow(
-            r1 & 65535u64) : i64)
+        let ox: i64 = ((int.narrow(r0 & 127u64) : i64) - 16i64) * FP_ONE
+            + (int.narrow((r0 >> 7u64) & 65535u64) : i64)
+        let oy: i64 = ((int.narrow((r0 >> 23u64) & 127u64) : i64) - 16i64) * FP_ONE
+            + (int.narrow((r0 >> 30u64) & 65535u64) : i64)
+        let oz: i64 = ((int.narrow((r0 >> 46u64) & 127u64) : i64) - 16i64) * FP_ONE
+            + (int.narrow(r1 & 65535u64) : i64)
         let dx: i64 = ((int.narrow((r1 >> 16u64) & 511u64) : i64) - 256i64) * 256i64
         let dy: i64 = ((int.narrow((r1 >> 25u64) & 511u64) : i64) - 256i64) * 256i64
         let dz: i64 = ((int.narrow((r1 >> 34u64) & 511u64) : i64) - 256i64) * 256i64
@@ -1183,11 +1224,14 @@ fn m3_transparent_culling_matches_face_oracle() -> Result[(), ()] {
     mesh_world_chunk(solid_world, origin, mats, true, mut scratch, mut out)
     verify_world_mesh_against_oracle(solid_world, origin, transparent_ids, out)
     for dir in 0u64 .. 6u64 {
-        assert(out.transparent_pass.face_count[dir] == if dir == int.widen(FACE_NY) {
-            0u32
-        } else {
-            1u32
-        })
+        assert(
+            out.transparent_pass.face_count[dir]
+                == if dir == int.widen(FACE_NY) {
+                    0u32
+                } else {
+                    1u32
+                },
+        )
     }
     // Reclassifying one material exposes the opaque side of that seam.
     material_set_cull_class(mut mats, 233, Opaque)
@@ -1278,8 +1322,9 @@ fn a1_visibility_never_false_occludes() -> Result[(), ()] {
     let vis_solid = dda_raycast_visibility(w, solid_ray)
     let l0_solid = dda_raycast_bruteforce_l0(w, solid_ray)
     assert(vis_solid.hit && vis_solid.early_and_hit)
-    assert(vis_solid.vx == l0_solid.vx && vis_solid.vy == l0_solid.vy && vis_solid.vz ==
-        l0_solid.vz)
+    assert(
+        vis_solid.vx == l0_solid.vx && vis_solid.vy == l0_solid.vy && vis_solid.vz == l0_solid.vz,
+    )
     assert(vis_solid.face == l0_solid.face && vis_solid.t_fp == l0_solid.t_fp)
     let _ = world_set_voxel(mut w, 21, 13, 13, MAT_AIR)
     assert(!chunk_l1_and(w.chunks[0], 5, 3, 3))
@@ -1301,8 +1346,15 @@ fn a1_visibility_never_false_occludes() -> Result[(), ()] {
         let lx: i64 = (int.narrow(r1 & 31u64) : i64) * FP_ONE + FP_HALF
         let ly: i64 = (int.narrow((r1 >> 5u64) & 31u64) : i64) * FP_ONE + FP_HALF
         let lz: i64 = (int.narrow((r1 >> 10u64) & 31u64) : i64) * FP_ONE + FP_HALF
-        let ray = RayFp(ox: sx, oy: sy, oz: sz, dx: lx - sx, dy: ly - sy, dz: lz - sz,
-            max_t_fp: 65536u64)
+        let ray = RayFp(
+            ox: sx,
+            oy: sy,
+            oz: sz,
+            dx: lx - sx,
+            dy: ly - sy,
+            dz: lz - sz,
+            max_t_fp: 65536u64,
+        )
         let hv = dda_raycast_visibility(w, ray)
         let bl = dda_raycast_bruteforce_l0(w, ray)
         assert(!(hv.hit && !bl.hit))
@@ -1316,12 +1368,24 @@ fn a1_visibility_never_false_occludes() -> Result[(), ()] {
     add_mixed_chunk(mut room, ChunkCoord(x: 0, y: 0, z: 0))
     build_structure(mut room, 4, 4, 16, 12, TEST_MAT_STONE)
     // Listener stands in the upper story (y = 8, between mid-floor y = 6 and roof y = 11).
-    let rev_closed = probe_reverb_fp(room, 12 * FP_ONE, 8 * FP_ONE, 12 * FP_ONE, 40u64 * 65536u64,
-        16u32)
+    let rev_closed = probe_reverb_fp(
+        room,
+        12 * FP_ONE,
+        8 * FP_ONE,
+        12 * FP_ONE,
+        40u64 * 65536u64,
+        16u32,
+    )
     assert(rev_closed.sky_escapes == 0u32 && rev_closed.hits == 16u32)
     let _ = carve_box(mut room, 5, 10, 5, 19, 13, 19)
-    let rev_open = probe_reverb_fp(room, 12 * FP_ONE, 8 * FP_ONE, 12 * FP_ONE, 40u64 * 65536u64,
-        16u32)
+    let rev_open = probe_reverb_fp(
+        room,
+        12 * FP_ONE,
+        8 * FP_ONE,
+        12 * FP_ONE,
+        40u64 * 65536u64,
+        16u32,
+    )
     assert(rev_open.sky_escapes > 0u32)
     assert(rev_open.sky_escape_bps > rev_closed.sky_escape_bps)
     Ok(())
@@ -1330,8 +1394,14 @@ fn a1_visibility_never_false_occludes() -> Result[(), ()] {
 // ============================================================================
 // LAW A2: Collapse matches brute-force ground BFS (split bricks + disjoint faces)
 // ============================================================================
-fn assert_world_matches_ground_bfs(w: World, sx: u64, sy: u64, sz: u64, ground_y: i32,
-    mats: MaterialTable) {
+fn assert_world_matches_ground_bfs(
+    w: World,
+    sx: u64,
+    sy: u64,
+    sz: u64,
+    ground_y: i32,
+    mats: MaterialTable,
+) {
     let supported = oracle_ground_bfs(w, sx, sy, sz, ground_y, mats)
     for y in 0u64 .. sy {
         for x in 0u64 .. sx {
@@ -1359,8 +1429,14 @@ fn run_collapse_to_convergence(
     let mut ticks: u32 = 0
     loop {
         ticks += 1
-        let res = collapse_step(mut solver, mut w, work_budget, 16u32, mut out_carves,
-            mut out_debris)
+        let res = collapse_step(
+            mut solver,
+            mut w,
+            work_budget,
+            16u32,
+            mut out_carves,
+            mut out_debris,
+        )
         if res.converged {
             return ticks
         }
@@ -1529,8 +1605,13 @@ fn a2_collapse_debris_preserves_voxel_material() -> Result[(), ()] {
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(32)
     let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(32)
     let zero_alloc = bound bytes 0 {
-        let _ = run_collapse_to_convergence(mut solver, mut w, 50000, mut out_carves,
-            mut out_debris)
+        let _ = run_collapse_to_convergence(
+            mut solver,
+            mut w,
+            50000,
+            mut out_carves,
+            mut out_debris,
+        )
     }
     let _ = result.unwrap(zero_alloc)
     let mut seen: Inline[bool, 32] = [false; 32]
@@ -1602,14 +1683,26 @@ fn a3_air_connectivity_matches_brute_force() -> Result[(), ()] {
         }
     }
     let mut vscratch = visibility_scratch_new(2)
-    assert(!has_air_path(w, ChunkCoord(x: 0, y: 0, z: 0), ChunkCoord(x: 2, y: 0, z: 0), 2,
-        mut vscratch))
+    assert(
+        !has_air_path(
+            w,
+            ChunkCoord(x: 0, y: 0, z: 0),
+            ChunkCoord(x: 2, y: 0, z: 0),
+            2,
+            mut vscratch,
+        ),
+    )
     let slot_100 = option.unwrap(world_chunk_slot(w, ChunkCoord(x: 1, y: 0, z: 0)))
     chunk_materialize(mut w.chunks[slot_100])
     let _ = carve_box_chunk(mut w.chunks[slot_100], 0, 15, 15, 32, 17, 17)
     let _ = update_chunk_air_vis(mut w.chunks[slot_100], mut scratch)
-    assert(has_air_path(w, ChunkCoord(x: 0, y: 0, z: 0), ChunkCoord(x: 2, y: 0, z: 0), 2,
-        mut vscratch))
+    assert(has_air_path(
+        w,
+        ChunkCoord(x: 0, y: 0, z: 0),
+        ChunkCoord(x: 2, y: 0, z: 0),
+        2,
+        mut vscratch,
+    ))
     Ok(())
 }
 
@@ -1653,21 +1746,44 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
         assert(hb.hit == hv.hit)
         collapse_notify_box_carved(mut solver, w, 7, 0, 7, 14, 6, 14, mats)
         let _ = collapse_step(mut solver, mut w, 10000, 16u32, mut out_carves, mut out_debris)
-        let filled = world_fill_box(mut w, VoxelCoord(x: 3, y: 1, z: 3),
-            VoxelCoord(x: 9, y: 7, z: 9), TEST_MAT_STONE)
+        let filled = world_fill_box(
+            mut w,
+            VoxelCoord(x: 3, y: 1, z: 3),
+            VoxelCoord(x: 9, y: 7, z: 9),
+            TEST_MAT_STONE,
+        )
         assert(filled > 0u64)
-        assert(
-            world_box_has_solid(w, VoxelCoord(x: 0, y: 0, z: 0), VoxelCoord(x: 32, y: 32, z: 32)))
+        assert(world_box_has_solid(
+            w,
+            VoxelCoord(x: 0, y: 0, z: 0),
+            VoxelCoord(x: 32, y: 32, z: 32),
+        ))
         let _ = update_chunk_air_vis(mut w.chunks[0], mut air_scratch)
         let _ = probe_reverb_fp(w, 10 * FP_ONE, 6 * FP_ONE, 10 * FP_ONE, 32u64 * 65536u64, 16u32)
-        let _ = probe_occlusion_fp(w, 2 * FP_ONE, 5 * FP_ONE, 8 * FP_ONE, 20 * FP_ONE, 5 * FP_ONE,
-            8 * FP_ONE, mats)
-        let dec_res = decode_chunk_rle_into(rle_buf, 0, list.len(rle_buf), false, dummy,
-            mut rle_dst)
-        assert(match dec_res {
-            Ok(()) => true,
-            Error(_) => false
-        })
+        let _ = probe_occlusion_fp(
+            w,
+            2 * FP_ONE,
+            5 * FP_ONE,
+            8 * FP_ONE,
+            20 * FP_ONE,
+            5 * FP_ONE,
+            8 * FP_ONE,
+            mats,
+        )
+        let dec_res = decode_chunk_rle_into(
+            rle_buf,
+            0,
+            list.len(rle_buf),
+            false,
+            dummy,
+            mut rle_dst,
+        )
+        assert(
+            match dec_res {
+                Ok(()) => true,
+                Error(_) => false
+            },
+        )
     }
     let _ = result.unwrap(zero_res)
     Ok(())
@@ -1701,10 +1817,12 @@ fn q1_remesh_queue_revisions_and_neighbors() -> Result[(), ()] {
     let j3 = option.unwrap(remesh_pop(mut q))
     assert(j3.coord == c_px)
     assert(remesh_complete(mut q, c_px, j3.rev, j3.global_epoch))
-    assert(match remesh_pop(mut q) {
-        None => true,
-        Some(_) => false
-    })
+    assert(
+        match remesh_pop(mut q) {
+            None => true,
+            Some(_) => false
+        },
+    )
     remesh_mark_voxel_dirty(mut q, w, 31, 10, 10, Urgent)
     let a = option.unwrap(remesh_pop(mut q))
     let b = option.unwrap(remesh_pop(mut q))
@@ -1714,10 +1832,12 @@ fn q1_remesh_queue_revisions_and_neighbors() -> Result[(), ()] {
     remesh_mark_voxel_dirty(mut q, w, 0, 10, 10, Normal)
     let only = option.unwrap(remesh_pop(mut q))
     assert(only.coord == c0)
-    assert(match remesh_pop(mut q) {
-        None => true,
-        Some(_) => false
-    })
+    assert(
+        match remesh_pop(mut q) {
+            None => true,
+            Some(_) => false
+        },
+    )
     Ok(())
 }
 
@@ -1742,8 +1862,15 @@ fn v6_wire_rle_flate_delta_roundtrip() -> Result[(), ()] {
     let mut damaged = chunk_mixed_empty()
     let mut rle_scratch: Bytes = list.with_capacity(65536)
     encode_chunk_rle(base, false, dummy, mut rle_scratch)
-    let _ = result.unwrap(
-        decode_chunk_rle_into(rle_scratch, 0, list.len(rle_scratch), false, dummy, mut damaged))
+    let _ = result
+        .unwrap(decode_chunk_rle_into(
+        rle_scratch,
+        0,
+        list.len(rle_scratch),
+        false,
+        dummy,
+        mut damaged,
+    ))
     let _ = carve_sphere_chunk(mut damaged, 16, 12, 16, 5)
     let _ = carve_box_chunk(mut damaged, 4, 8, 4, 10, 16, 10)
     damaged.rev = 42
@@ -1754,13 +1881,13 @@ fn v6_wire_rle_flate_delta_roundtrip() -> Result[(), ()] {
     encode_chunk_wire(coord, damaged, true, base, mut rle_scratch, mut wire_delta)
     assert(list.len(wire_delta) < 4096)
     let mut dec_full = chunk_mixed_empty()
-    let h_full = result.unwrap(
-        decode_chunk_wire_into(wire_full, dummy, mut rle_scratch, mut dec_full))
+    let h_full = result
+        .unwrap(decode_chunk_wire_into(wire_full, dummy, mut rle_scratch, mut dec_full))
     assert(h_full.coord == coord && h_full.chunk_rev == 42u32 && !h_full.is_xor_delta)
     assert(chunk_sha256(dec_full) == chunk_sha256(damaged))
     let mut dec_delta = chunk_mixed_empty()
-    let h_delta = result.unwrap(
-        decode_chunk_wire_into(wire_delta, base, mut rle_scratch, mut dec_delta))
+    let h_delta = result
+        .unwrap(decode_chunk_wire_into(wire_delta, base, mut rle_scratch, mut dec_delta))
     assert(h_delta.coord == coord && h_delta.chunk_rev == 42u32 && h_delta.is_xor_delta)
     assert(chunk_sha256(dec_delta) == chunk_sha256(damaged))
     let solid_c = chunk_solid(TEST_MAT_METAL)
@@ -1860,11 +1987,19 @@ fn f1_fill_box_matches_per_voxel_loop() -> Result[(), ()] {
             let cx = x0 >> 5i32
             let cy = y0 >> 5i32
             let cz = z0 >> 5i32
-            (VoxelCoord(x: cx << 5i32, y: cy << 5i32, z: cz << 5i32), VoxelCoord(x: (cx << 5i32) +
-                32, y: (cy << 5i32) + 32, z: (cz << 5i32) + 32))
+            (
+                VoxelCoord(x: cx << 5i32, y: cy << 5i32, z: cz << 5i32),
+                VoxelCoord(x: (cx << 5i32) + 32, y: (cy << 5i32) + 32, z: (cz << 5i32) + 32),
+            )
         } else {
-            (VoxelCoord(x: x0, y: y0, z: z0), VoxelCoord(x: x0 + rand_in(mut rng, 1, 41), y: y0 +
-                rand_in(mut rng, 1, 41), z: z0 + rand_in(mut rng, 1, 41)))
+            (
+                VoxelCoord(x: x0, y: y0, z: z0),
+                VoxelCoord(
+                    x: x0 + rand_in(mut rng, 1, 41),
+                    y: y0 + rand_in(mut rng, 1, 41),
+                    z: z0 + rand_in(mut rng, 1, 41),
+                ),
+            )
         }
         let m = rand_material(mut rng)
         let changed = world_fill_box(mut fast, min, max, m)
@@ -1887,8 +2022,15 @@ fn f1_fill_box_matches_per_voxel_loop() -> Result[(), ()] {
         assert(changed == expected)
         assert_worlds_equal(fast, oracle)
     }
-    assert(world_fill_box(mut fast, VoxelCoord(x: 4, y: 4, z: 4), VoxelCoord(x: 4, y: 9, z: 9),
-        TEST_MAT_STONE) == 0u64)
+    assert(
+        world_fill_box(
+            mut fast,
+            VoxelCoord(x: 4, y: 4, z: 4),
+            VoxelCoord(x: 4, y: 9, z: 9),
+            TEST_MAT_STONE,
+        )
+            == 0u64,
+    )
     assert_worlds_equal(fast, oracle)
     Ok(())
 }
@@ -1933,8 +2075,11 @@ fn b1_box_has_solid_matches_voxel_scan() -> Result[(), ()] {
     let mut rng: u64 = 0xB0C5B0C5u64
     let mut points: List[VoxelCoord] = list.new()
     for _ in 0u64 .. 48u64 {
-        let p = VoxelCoord(x: rand_in(mut rng, -32, 32), y: rand_in(mut rng, 0, 32),
-            z: rand_in(mut rng, -32, 32))
+        let p = VoxelCoord(
+            x: rand_in(mut rng, -32, 32),
+            y: rand_in(mut rng, 0, 32),
+            z: rand_in(mut rng, -32, 32),
+        )
         let _ = world_set_voxel(mut w, p.x, p.y, p.z, TEST_MAT_METAL)
         list.push(mut points, p)
     }
@@ -1948,17 +2093,35 @@ fn b1_box_has_solid_matches_voxel_scan() -> Result[(), ()] {
             let x0 = rand_in(mut rng, -40, 72)
             let y0 = rand_in(mut rng, -8, 40)
             let z0 = rand_in(mut rng, -40, 40)
-            (VoxelCoord(x: x0, y: y0, z: z0), VoxelCoord(x: x0 + rand_in(mut rng, -2, 12), y: y0 +
-                rand_in(mut rng, -2, 12), z: z0 + rand_in(mut rng, -2, 12)))
+            (
+                VoxelCoord(x: x0, y: y0, z: z0),
+                VoxelCoord(
+                    x: x0 + rand_in(mut rng, -2, 12),
+                    y: y0 + rand_in(mut rng, -2, 12),
+                    z: z0 + rand_in(mut rng, -2, 12),
+                ),
+            )
         } else if kind == 1u64 {
             // Edges within one voxel of a known solid voxel, on either side.
-            (VoxelCoord(x: p.x + rand_in(mut rng, -3, 2), y: p.y + rand_in(mut rng, -3, 2), z: p.z +
-                rand_in(mut rng, -3, 2)), VoxelCoord(x: p.x + rand_in(mut rng, 0, 4), y: p.y +
-                rand_in(mut rng, 0, 4), z: p.z + rand_in(mut rng, 0, 4)))
+            (
+                VoxelCoord(
+                    x: p.x + rand_in(mut rng, -3, 2),
+                    y: p.y + rand_in(mut rng, -3, 2),
+                    z: p.z + rand_in(mut rng, -3, 2),
+                ),
+                VoxelCoord(
+                    x: p.x + rand_in(mut rng, 0, 4),
+                    y: p.y + rand_in(mut rng, 0, 4),
+                    z: p.z + rand_in(mut rng, 0, 4),
+                ),
+            )
         } else {
             // A single voxel at or next to a known solid voxel.
-            let q = VoxelCoord(x: p.x + rand_in(mut rng, -1, 2), y: p.y + rand_in(mut rng, -1, 2),
-                z: p.z + rand_in(mut rng, -1, 2))
+            let q = VoxelCoord(
+                x: p.x + rand_in(mut rng, -1, 2),
+                y: p.y + rand_in(mut rng, -1, 2),
+                z: p.z + rand_in(mut rng, -1, 2),
+            )
             (q, VoxelCoord(x: q.x + 1, y: q.y + 1, z: q.z + 1))
         }
         let expected = oracle_box_has_solid(w, min, max)
@@ -2049,8 +2212,16 @@ fn a2_large_detached_plate_budget_and_order() -> Result[(), ()] {
     assert(capacity_stops > 0 && work == all.work_used + capacity_stops)
     assert(next_carve == 64 && next_debris == 4096 && clusters == all.debris_clusters)
     for i in 0u64 .. 64u64 {
-        assert(expected_carves[i] == make_brick_clear_cmd(0, 0, 0, int.truncate(8 + (i / 8) * 64 +
-            i % 8), int.truncate(i)))
+        assert(
+            expected_carves[i]
+                == make_brick_clear_cmd(
+                    0,
+                    0,
+                    0,
+                    int.truncate(8 + (i / 8) * 64 + i % 8),
+                    int.truncate(i),
+                ),
+        )
     }
     for x in 0i32 .. 32i32 {
         for y in 0i32 .. 32i32 {
@@ -2156,8 +2327,11 @@ fn a2_collapse_edit_admission_across_suspensions() -> Result[(), ()] {
 }
 
 fn occurrence_voxel(b: u64) -> VoxelCoord {
-    VoxelCoord(x: int.narrow((b & 7) * 4 + 1), y: int.narrow(((b >> 3) & 7) * 4 + 1),
-        z: int.narrow((b >> 6) * 4 + 1))
+    VoxelCoord(
+        x: int.narrow((b & 7) * 4 + 1),
+        y: int.narrow(((b >> 3) & 7) * 4 + 1),
+        z: int.narrow((b >> 6) * 4 + 1),
+    )
 }
 
 fn occurrence_bricks(seed: u64) -> List[u64] {
@@ -2173,13 +2347,24 @@ fn occurrence_bricks(seed: u64) -> List[u64] {
     bricks
 }
 
-fn fill_occurrence_bricks(mut w: World, mut s: CollapseSolver, bricks: List[u64],
-    mats: MaterialTable) {
+fn fill_occurrence_bricks(
+    mut w: World,
+    mut s: CollapseSolver,
+    bricks: List[u64],
+    mats: MaterialTable,
+) {
     for b in bricks {
         let q = occurrence_voxel(b)
         let _ = world_set_voxel(mut w, q.x, q.y, q.z, TEST_MAT_STONE)
-        let _ = collapse_notify_brick_carved(mut s, w, ChunkCoord(x: 0, y: 0, z: 0), b & 7, (b >>
-            3) & 7, b >> 6, mats)
+        let _ = collapse_notify_brick_carved(
+            mut s,
+            w,
+            ChunkCoord(x: 0, y: 0, z: 0),
+            b & 7,
+            (b >> 3) & 7,
+            b >> 6,
+            mats,
+        )
     }
 }
 
@@ -2209,8 +2394,14 @@ fn a2_debris_occurrences_across_passes_and_drains() -> Result[(), ()] {
                 let mut seen: u64 = 0
                 let mut counted: u64 = 0
                 for _ in 0u64 .. 2000u64 {
-                    let step = collapse_step(mut s, mut w, budget, int.truncate(group), mut carves,
-                        mut debris)
+                    let step = collapse_step(
+                        mut s,
+                        mut w,
+                        budget,
+                        int.truncate(group),
+                        mut carves,
+                        mut debris,
+                    )
                     assert(!step.occurrence_exhausted && step.work_used <= budget)
                     assert(list.len(carves) == list.len(debris))
                     counted += int.widen(step.debris_clusters)
@@ -2219,13 +2410,25 @@ fn a2_debris_occurrences_across_passes_and_drains() -> Result[(), ()] {
                         let q = occurrence_voxel(b)
                         let d = debris[i]
                         assert(d.cluster_occurrence == occurrence + 1 + seen / group)
-                        assert(int.widen(d.x) == q.x && int.widen(d.y) == q.y && int.widen(d.z) ==
-                            q.z && d.material_id == TEST_MAT_STONE)
+                        assert(
+                            int.widen(d.x) == q.x
+                                && int.widen(d.y) == q.y
+                                && int.widen(d.z) == q.z
+                                && d.material_id == TEST_MAT_STONE,
+                        )
                         if seed == 0 {
                             assert(d.cluster_hash == 0xcb2f29c5u32)
                         }
-                        assert(carves[i] == make_brick_clear_cmd(0, 0, 0, int.truncate(b),
-                            int.truncate(carve_seq)))
+                        assert(
+                            carves[i]
+                                == make_brick_clear_cmd(
+                                    0,
+                                    0,
+                                    0,
+                                    int.truncate(b),
+                                    int.truncate(carve_seq),
+                                ),
+                        )
                         assert(world_material(w, q.x, q.y, q.z) == MAT_AIR)
                         carve_seq += 1
                         seen += 1

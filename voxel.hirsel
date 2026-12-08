@@ -21,8 +21,12 @@ pub fn line_of_sight(w: World, a: math3d.Vec3, b: math3d.Vec3) -> bool {
 }
 
 /// A8 reverb probe accepting a `math3d.Vec3` listener position.
-pub fn probe_reverb_vec3(w: World, listener: math3d.Vec3, max_dist: f32, ray_count: u32) ->
-    ReverbProbeResult {
+pub fn probe_reverb_vec3(
+    w: World,
+    listener: math3d.Vec3,
+    max_dist: f32,
+    ray_count: u32,
+) -> ReverbProbeResult {
     probe_reverb(w, listener.x, listener.y, listener.z, max_dist, ray_count)
 }
 
@@ -134,11 +138,14 @@ pub fn hash_mesh_into(mut h: std.sha256.Sha256, out: MeshPass) noalloc {
 
 /// Feed a RayHit into a SHA-256 state.
 pub fn hash_ray_hit_into(mut h: std.sha256.Sha256, r: RayHit) noalloc {
-    std.sha256.add_byte(mut h, if r.hit {
-        1u8
-    } else {
-        0u8
-    })
+    std.sha256.add_byte(
+        mut h,
+        if r.hit {
+            1u8
+        } else {
+            0u8
+        },
+    )
     hash_i32_le(mut h, r.vx)
     hash_i32_le(mut h, r.vy)
     hash_i32_le(mut h, r.vz)

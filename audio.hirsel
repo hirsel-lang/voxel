@@ -30,7 +30,10 @@ pub type OcclusionProbeResult: send + cross {
 
 // 16 deterministic nearly-uniform Fibonacci-sphere unit directions in FP16 (|d| ~= 65536).
 // Upper hemisphere and horizontal/downward directions balanced for indoor/outdoor room detection.
-const REVERB_DIRS_X: Inline[i64, 16] = [
+const REVERB_DIRS_X: Inline[
+    i64,
+    16,
+] = [
     0,
     29055,
     -26415,
@@ -49,7 +52,10 @@ const REVERB_DIRS_X: Inline[i64, 16] = [
     -25086,
 ]
 
-const REVERB_DIRS_Y: Inline[i64, 16] = [
+const REVERB_DIRS_Y: Inline[
+    i64,
+    16,
+] = [
     61440,
     53248,
     45056,
@@ -68,7 +74,10 @@ const REVERB_DIRS_Y: Inline[i64, 16] = [
     -61440,
 ]
 
-const REVERB_DIRS_Z: Inline[i64, 16] = [
+const REVERB_DIRS_Z: Inline[
+    i64,
+    16,
+] = [
     22813,
     25148,
     -39589,
@@ -267,8 +276,8 @@ pub fn probe_occlusion_fp(
                     skip_size = 4
                 } else {
                     // Read exact L0 (or AND brick guaranteed solid) + exact voxel material!
-                    if chunk_l1_and(chunk, lx >> 2, ly >> 2, lz >> 2) || chunk_is_solid(chunk, lx,
-                        ly, lz) {
+                    if chunk_l1_and(chunk, lx >> 2, ly >> 2, lz >> 2)
+                        || chunk_is_solid(chunk, lx, ly, lz) {
                         let mat_u: u64 = int.widen(chunk_material(chunk, lx, ly, lz))
                         solid_voxels += 1
                         weighted_thickness_fp += int.widen(mats.acoustic_weight_fp[mat_u])

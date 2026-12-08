@@ -47,8 +47,9 @@ fn build_structure_chunk() -> voxel.Chunk {
             for z in 2u64 .. 30u64 {
                 let is_floor = y == 0 || y == 9 || y == 18 || y == 27
                 let is_wall = x == 2 || x == 29 || z == 2 || z == 29
-                let is_window = !is_floor && (y % 9 >= 3 && y % 9 <= 6) && ((x % 6 == 0) || (z %
-                    6 == 0))
+                let is_window = !is_floor
+                    && (y % 9 >= 3 && y % 9 <= 6)
+                    && ((x % 6 == 0) || (z % 6 == 0))
                 if is_floor || (is_wall && !is_window) {
                     let m = if y == 0 {
                         B_MAT_GROUND
@@ -74,8 +75,13 @@ fn build_crater_chunk() -> voxel.Chunk {
     take c
 }
 
-fn measure_mesh_chunk(clock: Clock, out: Stdout, label: String, c: voxel.Chunk,
-    mats: voxel.MaterialTable) waits {
+fn measure_mesh_chunk(
+    clock: Clock,
+    out: Stdout,
+    label: String,
+    c: voxel.Chunk,
+    mats: voxel.MaterialTable,
+) waits {
     let mut scratch = voxel.mesher_scratch_new()
     let mut mout = voxel.mesh_output_new(16384, 0)
     for _ in 0u64 .. 10u64 {
@@ -94,8 +100,9 @@ fn measure_mesh_chunk(clock: Clock, out: Stdout, label: String, c: voxel.Chunk,
     let p99_ns = times[(samples * 99) / 100]
     let med_us = med_ns / 1000
     let p99_us = p99_ns / 1000
-    write_line(out,
-        "V4 \(label): quads=\(mout.opaque_pass.quad_count) median=\(med_us)us (\(med_ns)ns) p99=\(p99_us)us (\(p99_ns)ns)\n")
+    write_line(
+        out, "V4 \(label): quads=\(mout.opaque_pass.quad_count) median=\(med_us)us (\(med_ns)ns) p99=\(p99_us)us (\(p99_ns)ns)\n",
+    )
 }
 
 fn build_v5_structure(mut w: voxel.World, ox: i32, oz: i32) {
@@ -159,8 +166,14 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
     loop {
         ticks += 1
         let t0 = host.mono_ns(clock)
-        let res = voxel.collapse_step(mut solver, mut w, 400000, 16u32, mut out_carves,
-            mut out_debris)
+        let res = voxel.collapse_step(
+            mut solver,
+            mut w,
+            400000,
+            16u32,
+            mut out_carves,
+            mut out_debris,
+        )
         let t1 = host.mono_ns(clock)
         list.push(mut tick_times, t1 - t0)
         total_cleared += res.cleared_voxels
@@ -184,8 +197,7 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
     let p99_us = p99_ns / 1000
     let total_us = sum_ns / 1000
     write_line(
-        out,
-        "V5 10-collapse: ticks=\(ticks) cleared_voxels=\(total_cleared) debris_clusters=\(total_debris) notify=\(notify_us)us tick_p99=\(p99_us)us tick_max=\(max_us)us total=\(total_us)us\n",
+        out, "V5 10-collapse: ticks=\(ticks) cleared_voxels=\(total_cleared) debris_clusters=\(total_debris) notify=\(notify_us)us tick_p99=\(p99_us)us tick_max=\(max_us)us total=\(total_us)us\n",
     )
 }
 

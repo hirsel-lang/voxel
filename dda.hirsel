@@ -72,8 +72,10 @@ pub fn ray_fp_from_f32(
     let mt: u64 = if float.le(max_dist, 0.0f32) {
         0
     } else {
-        let r: Result[u64, FloatError] = float.to_int(float.floor(float.widen(max_dist) *
-            65536.0f64 + 0.5f64))
+        let r: Result[
+            u64,
+            FloatError,
+        ] = float.to_int(float.floor(float.widen(max_dist) * 65536.0f64 + 0.5f64))
         match r {
             Ok(v) => v,
             Error(_) => 0,
@@ -356,8 +358,12 @@ fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode:
                         }
                     } else if chunk_l2_and(chunk, ox_c, oy_c, oz_c) {
                         // A1 AND pyramid hit at L2 (16^3): every voxel below is solid!
-                        let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
-                            face_z_flip)
+                        let out_face = unmirror_face(
+                            entry_face_m,
+                            face_x_flip,
+                            face_y_flip,
+                            face_z_flip,
+                        )
                         let mat = chunk_material(chunk, lx, ly, lz)
                         return RayHit(
                             hit: true,
@@ -379,8 +385,8 @@ fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode:
                             let sub_x = bx & 6
                             let sub_y = by & 6
                             let sub_z = bz & 6
-                            let sub_mask = (3u64 << ((sub_y << 3) | sub_x)) | (3u64 << (((sub_y +
-                                1) << 3) | sub_x))
+                            let sub_mask = (3u64 << ((sub_y << 3) | sub_x))
+                                | (3u64 << (((sub_y + 1) << 3) | sub_x))
                             let sub_or = (chunk.occ_l1[sub_z] | chunk.occ_l1[sub_z + 1]) & sub_mask
                             if sub_or == 0 {
                                 skip_size = 8
@@ -389,8 +395,12 @@ fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode:
                             }
                         } else if chunk_l1_and(chunk, bx, by, bz) {
                             // A1 AND pyramid hit at L1 (4^3): every voxel below is solid!
-                            let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
-                                face_z_flip)
+                            let out_face = unmirror_face(
+                                entry_face_m,
+                                face_x_flip,
+                                face_y_flip,
+                                face_z_flip,
+                            )
                             let mat = chunk_material(chunk, lx, ly, lz)
                             return RayHit(
                                 hit: true,
@@ -407,8 +417,12 @@ fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode:
                             // Partially solid brick (OR=1, AND=0): MUST descend to L0!
                             let _ = visibility_mode
                             if chunk_is_solid(chunk, lx, ly, lz) {
-                                let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
-                                    face_z_flip)
+                                let out_face = unmirror_face(
+                                    entry_face_m,
+                                    face_x_flip,
+                                    face_y_flip,
+                                    face_z_flip,
+                                )
                                 let mat = chunk_material(chunk, lx, ly, lz)
                                 return RayHit(
                                     hit: true,
@@ -427,8 +441,12 @@ fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode:
                 } else {
                     // Brute-force voxel-by-voxel L0 check.
                     if chunk_is_solid(chunk, lx, ly, lz) {
-                        let out_face = unmirror_face(entry_face_m, face_x_flip, face_y_flip,
-                            face_z_flip)
+                        let out_face = unmirror_face(
+                            entry_face_m,
+                            face_x_flip,
+                            face_y_flip,
+                            face_z_flip,
+                        )
                         let mat = chunk_material(chunk, lx, ly, lz)
                         return RayHit(
                             hit: true,

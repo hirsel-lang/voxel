@@ -326,8 +326,12 @@ pub fn traverse_visible_chunks(
             let rx = nc.x - cam_chunk.x
             let ry = nc.y - cam_chunk.y
             let rz = nc.z - cam_chunk.z
-            if rx < -max_radius || rx > max_radius || ry < -max_radius || ry > max_radius || rz <
-                -max_radius || rz > max_radius {
+            if rx < -max_radius
+                || rx > max_radius
+                || ry < -max_radius
+                || ry > max_radius
+                || rz < -max_radius
+                || rz > max_radius {
                 continue
             }
             let ux: u64 = int.narrow(rx + max_radius)

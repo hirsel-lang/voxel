@@ -27,8 +27,11 @@ pub type ChunkWireHeader: key + send + cross {
 }
 
 // The run-length format allows up to five octets, including nonminimal encodings.
-const RUN_LENGTH: bitpack.VarintPolicy = bitpack.VarintPolicy(max_octets: 5,
-    max_value: 0x7ffffffffu64, minimal: false)
+const RUN_LENGTH: bitpack.VarintPolicy = bitpack.VarintPolicy(
+    max_octets: 5,
+    max_value: 0x7ffffffffu64,
+    minimal: false,
+)
 
 fn chunk_mat_at_linear(c: Chunk, idx: u64) -> u8 noalloc {
     if c.homogeneous_mat == HOMO_AIR {
@@ -82,8 +85,9 @@ pub fn decode_chunk_rle_into(
     mut dst: Chunk,
 ) -> Result[(), WireError] noalloc {
     let mut reader = bitpack.cursor(rle_data, lo, hi) ?=> |_| Truncated
-    if dst.homogeneous_mat != HOMO_MIXED || list.len(dst.occ_l0) != CHUNK_COLS || list.len(
-        dst.materials) != CHUNK_VOXELS {
+    if dst.homogeneous_mat != HOMO_MIXED
+        || list.len(dst.occ_l0) != CHUNK_COLS
+        || list.len(dst.materials) != CHUNK_VOXELS {
         return Error(LengthMismatch(list.len(dst.materials)))
     }
     list.fill_slice(mut dst.occ_l0, 0, CHUNK_COLS, 0)
@@ -222,8 +226,13 @@ pub fn decode_chunk_wire_into(
         let mut in_pos = WIRE_HEADER_BYTES
         let in_len = list.len(wire_data)
         loop {
-            let step = match std.flate.decode_step(mut dec, mut rle_scratch, wire_data, in_pos,
-                in_len) {
+            let step = match std.flate.decode_step(
+                mut dec,
+                mut rle_scratch,
+                wire_data,
+                in_pos,
+                in_len,
+            ) {
                 Ok(st) => st,
                 Error(_) => return Error(FlateFailed),
             }

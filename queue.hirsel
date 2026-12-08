@@ -153,8 +153,8 @@ pub fn remesh_mark_voxel_dirty(
                 if dx != 0 || dy != 0 || dz != 0 {
                     let nc = ChunkCoord(x: coord.x + dx, y: coord.y + dy, z: coord.z + dz)
                     if let Some(slot) = world_chunk_slot(w, nc) {
-                        if w.chunks[slot].homogeneous_mat != HOMO_AIR && w.chunks[slot].occ_l2 !=
-                            0 {
+                        if w.chunks[slot].homogeneous_mat != HOMO_AIR
+                            && w.chunks[slot].occ_l2 != 0 {
                             let _ = remesh_mark_chunk(mut q, nc, priority)
                         }
                     }
@@ -231,8 +231,12 @@ pub fn remesh_pop(mut q: RemeshQueue) -> Option[RemeshJob] {
 
 /// Complete an in-flight remesh job. Returns true iff the result is fresh (rev and epoch match);
 /// returns false if stale (caller should drop it). Automatically re-enqueues if redirtied.
-pub fn remesh_complete(mut q: RemeshQueue, coord: ChunkCoord, finished_rev: u32,
-    finished_epoch: u16) -> bool {
+pub fn remesh_complete(
+    mut q: RemeshQueue,
+    coord: ChunkCoord,
+    finished_rev: u32,
+    finished_epoch: u16,
+) -> bool {
     let st = match option.copied(map.get(q.state, coord)) {
         Some(s) => s,
         None => QSTATE_IDLE,
