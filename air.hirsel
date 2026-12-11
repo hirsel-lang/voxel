@@ -1,3 +1,5 @@
+//! Deterministic destructible 32^3 voxel engine: occupancy pyramids, binary greedy meshing, DDA, air connectivity, and collapse.
+
 // A3 Air connectivity: per-chunk 15-bit face-pair visibility mask computed by
 // word-parallel Kogge-Stone Z-column flood over air, plus Tom Crawley's 2014
 // chunk visibility traversal BFS from the camera chunk.
