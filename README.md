@@ -55,7 +55,7 @@ If the next pass would exhaust the 64-bit occurrence space, the step sets `occur
 
 Run `hirsel test . --all --locked` to verify:
 
-- **V1**: Cross-ISA bitwise determinism (pinned SHA-256 across Cranelift, LLVM, x86_64 Linux, and aarch64 Darwin).
+- **V1**: Cross-ISA bitwise determinism (pinned SHA-256 across x86_64 Linux and aarch64 Darwin).
 - **V2**: Mesh rasterization vs brute-force exposed faces + AO; hierarchical DDA vs brute-force L0 walk. The transparent culling law covers every ordered air/opaque/transparent pair inside a chunk and across all seam axes.
 - **A1**: Visibility and audio queries never false-occlude on partially solid OR bricks.
 - **A2**: Collapse matches brute-force ground BFS (including split bricks and disjoint touching faces) across multi-tick work-budget suspension. Each debris command retains the material of its cleared voxel.
