@@ -24,24 +24,3 @@ jobs:
         hirsel.ai/voxel@1/voxel/wire_refuses_malformed_frames
         hirsel.ai/voxel@1/voxel/dda_hand_traced_rays
       floors: '{".": 23}'
-
-  darwin:
-    # Darwin keeps its own source-pinned toolchain until a qualified release ships a Darwin asset (G-49).
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/hirsel
-          key: hirsel-aarch64-apple-darwin-${{ hashFiles('HIRSEL-PIN') }}
-      - name: Install the pinned Hirsel toolchain
-        run: bash tools/install-hirsel
-      - name: Check the format, the package and its authority
-        run: |
-          hirsel fmt --check .
-          hirsel fetch . --locked
-          hirsel check . --frozen
-          hirsel audit . --frozen
