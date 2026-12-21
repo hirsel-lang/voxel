@@ -1,0 +1,201 @@
+// Chunk wire frames built byte by byte from the documented layout: a 12-byte little-endian
+// header (i16 x, y, z; u32 revision; flags with bit 0 XOR delta and bits 1..3 codec;
+// homogeneous material), then `(material, ULEB128 run)` pairs, raw or inside an RFC 1951
+// raw deflate stream.
+fn frame(flags: u8, homogeneous: u8, payload: Bytes) -> Bytes {
+    let mut out: Bytes = [
+        0x01u8,
+        0x00u8,
+        0xFEu8,
+        0xFFu8,
+        0x03u8,
+        0x00u8,
+        0x04u8,
+        0x03u8,
+        0x02u8,
+        0x01u8,
+    ]
+    list.push(mut out, flags)
+    list.push(mut out, homogeneous)
+    list.extend(mut out, payload)
+    take out
+}
+
+fn decode(wire: Bytes, base: Chunk) -> (Result[ChunkWireHeader, WireError], Chunk) {
+    let mut dst = chunk_mixed_empty()
+    let mut scratch: Bytes = list.new()
+    let r = decode_chunk_wire_into(wire, base, mut scratch, mut dst)
+    (r, take dst)
+}
+
+// Material m at every voxel with y < split and n above, with occupancy exactly the non-air voxels.
+fn chunk_is_layered(c: Chunk, split: u64, m: u8, n: u8) -> bool {
+    for y in 0u64 .. 32u64 {
+        let want = if y < split {
+            m
+        } else {
+            n
+        }
+        for x in 0u64 .. 32u64 {
+            for z in 0u64 .. 32u64 {
+                if chunk_material(c, x, y, z) != want
+                    || chunk_is_solid(c, x, y, z) != (want != MAT_AIR) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn chunk_is_consistent(c: Chunk) -> bool {
+    for y in 0u64 .. 32u64 {
+        for x in 0u64 .. 32u64 {
+            for z in 0u64 .. 32u64 {
+                if chunk_is_solid(c, x, y, z) != (chunk_material(c, x, y, z) != MAT_AIR) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn refused_with(wire: Bytes, want: WireError) -> bool {
+    let (r, _) = decode(wire, chunk_mixed_empty())
+    match r {
+        Error(e) => e == want,
+        Ok(_) => false,
+    }
+}
+
+/// bug: A decoder that misreads the header fields, the run varints, the XOR base, or the
+/// stored deflate block, or that writes materials without matching occupancy.
+/// oracle: frames assembled by hand from the header layout, ULEB128 and RFC 1951 §3.2.4.
+@test
+pub fn wire_decodes_hand_built_frames() -> Result[(), String] {
+    let (r, c) = decode(frame(4u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x02u8]), chunk_mixed_empty())
+    let Ok(hdr) = r else {
+        return Error("one raw run of 32768 refused")
+    }
+    if hdr.coord != ChunkCoord(x: 1, y: -2, z: 3)
+        || hdr.chunk_rev != 0x01020304u32
+        || hdr.is_xor_delta
+        || hdr.codec != WIRE_CODEC_RLE_RAW {
+        return Error("header fields misread")
+    }
+    if !chunk_is_layered(c, 32u64, 5u8, 5u8) {
+        return Error("one raw run of material 5 did not fill the chunk")
+    }
+    let two_runs = frame(4u8, 0u8, [0x00u8, 0x80u8, 0x40u8, 0x07u8, 0x80u8, 0xC0u8, 0x01u8])
+    let (r, c) = decode(two_runs, chunk_mixed_empty())
+    if !result.is_ok(r) || !chunk_is_layered(c, 8u64, MAT_AIR, 7u8) {
+        return Error("8192 air then 24576 of material 7 did not split at y = 8")
+    }
+    let nonminimal = frame(4u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x82u8, 0x80u8, 0x00u8])
+    let (r, c) = decode(nonminimal, chunk_mixed_empty())
+    if !result.is_ok(r) || !chunk_is_layered(c, 32u64, 5u8, 5u8) {
+        return Error("five-octet nonminimal run length refused")
+    }
+    let mut base = chunk_mixed_empty()
+    list.fill_slice(mut base.materials, 0, CHUNK_VOXELS, 5u8)
+    let (r, c) = decode(frame(5u8, 0u8, [0x02u8, 0x80u8, 0x80u8, 0x02u8]), base)
+    let Ok(hdr) = r else {
+        return Error("XOR delta frame refused")
+    }
+    if !hdr.is_xor_delta || !chunk_is_layered(c, 32u64, 7u8, 7u8) {
+        return Error("XOR delta 2 against base 5 did not give 7")
+    }
+    let stored = frame(
+        2u8,
+        0u8,
+        [0x01u8, 0x04u8, 0x00u8, 0xFBu8, 0xFFu8, 0x05u8, 0x80u8, 0x80u8, 0x02u8],
+    )
+    let (r, c) = decode(stored, chunk_mixed_empty())
+    if !result.is_ok(r) || !chunk_is_layered(c, 32u64, 5u8, 5u8) {
+        return Error("stored deflate block of one run did not fill the chunk")
+    }
+    let (r, c) = decode(frame(0u8, 9u8, list.new()), chunk_mixed_empty())
+    if !result.is_ok(r) || !chunk_is_layered(c, 32u64, 9u8, 9u8) {
+        return Error("homogeneous material 9 did not fill the chunk")
+    }
+    let (r, c) = decode(frame(0u8, HOMO_AIR, list.new()), chunk_mixed_empty())
+    if !result.is_ok(r) || !chunk_is_layered(c, 32u64, MAT_AIR, MAT_AIR) {
+        return Error("homogeneous air did not clear the chunk")
+    }
+    Ok(())
+}
+
+/// bug: A hostile frame that is accepted, overruns the 32768 voxels, or leaves a chunk whose
+/// occupancy disagrees with its materials.
+/// oracle: the documented error for each defect, and occupancy set exactly on non-air voxels.
+@test
+pub fn wire_refuses_malformed_frames() -> Result[(), String] {
+    let full = frame(4u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x02u8])
+    for n in 0u64 .. WIRE_HEADER_BYTES {
+        if !refused_with(list.slice(full, 0, n), Truncated) {
+            return Error("short header not refused as truncated")
+        }
+    }
+    for codec in 3u8 .. 8u8 {
+        if !refused_with(
+            frame(codec << 1u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x02u8]),
+            InvalidCodec(codec),
+        ) {
+            return Error("unknown codec not refused")
+        }
+    }
+    if !refused_with(frame(4u8, 0u8, [0x05u8, 0x00u8]), InvalidRun) {
+        return Error("zero-length run not refused")
+    }
+    if !refused_with(frame(4u8, 0u8, [0x05u8, 0x81u8, 0x80u8, 0x02u8]), InvalidRun) {
+        return Error("run of 32769 not refused")
+    }
+    if !refused_with(
+        frame(4u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x01u8, 0x06u8, 0x81u8, 0x80u8, 0x01u8]),
+        InvalidRun,
+    ) {
+        return Error("runs summing past 32768 not refused")
+    }
+    if !refused_with(frame(4u8, 0u8, [0x05u8, 0x64u8]), Truncated) {
+        return Error("frame ending after 100 voxels not refused")
+    }
+    if !refused_with(
+        frame(4u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]),
+        Truncated,
+    ) {
+        return Error("six-octet run length not refused")
+    }
+    if !refused_with(
+        frame(4u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x02u8, 0x00u8]),
+        LengthMismatch(16u64),
+    ) {
+        return Error("trailing byte after a full chunk not refused")
+    }
+    if !refused_with(frame(2u8, 0u8, [0x07u8]), FlateFailed) {
+        return Error("reserved deflate block type not refused")
+    }
+    if !refused_with(
+        frame(2u8, 0u8, [0x01u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x80u8, 0x80u8, 0x02u8]),
+        FlateFailed,
+    ) {
+        return Error("stored block with a wrong NLEN not refused")
+    }
+    if !refused_with(
+        frame(2u8, 0u8, [0x01u8, 0x04u8, 0x00u8, 0xFBu8, 0xFFu8, 0x05u8, 0x80u8]),
+        Truncated,
+    ) {
+        return Error("stored block cut short not refused")
+    }
+    if !refused_with(
+        frame(2u8, 0u8, [0x01u8, 0x02u8, 0x00u8, 0xFDu8, 0xFFu8, 0x05u8, 0x64u8]),
+        Truncated,
+    ) {
+        return Error("deflate payload ending after 100 voxels not refused")
+    }
+    let (r, c) = decode(frame(0u8, MAT_AIR, list.new()), chunk_mixed_empty())
+    if result.is_ok(r) && !chunk_is_consistent(c) {
+        return Error("homogeneous material 0 left solid occupancy over air")
+    }
+    Ok(())
+}

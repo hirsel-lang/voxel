@@ -1,0 +1,102 @@
+fn one_voxel_world(x: i32, y: i32, z: i32, mat: u8) -> World {
+    let mut w = world_new()
+    for cz in -1i32 .. 2i32 {
+        for cx in -1i32 .. 2i32 {
+            let _ = world_set_chunk(mut w, ChunkCoord(x: cx, y: 0, z: cz), chunk_mixed_empty())
+        }
+    }
+    let _ = world_set_voxel(mut w, x, y, z, mat)
+    take w
+}
+
+fn half(v: i64) -> i64 noalloc {
+    v * 65536 + 32768
+}
+
+fn hits_at(h: RayHit, x: i32, y: i32, z: i32, face: u8, mat: u8, t_fp: u64) -> bool noalloc {
+    h.hit && h.vx == x && h.vy == y && h.vz == z && h.face == face && h.mat == mat && h.t_fp == t_fp
+}
+
+fn all_walks(w: World, ray: RayFp) -> (RayHit, RayHit, RayHit) {
+    (
+        dda_raycast_bruteforce_l0(w, ray),
+        dda_raycast_ballistic(w, ray),
+        dda_raycast_visibility(w, ray),
+    )
+}
+
+/// bug: A traversal that floors negative coordinates toward zero, mirrors the wrong octant,
+/// steps diagonals in the wrong order, reports the wrong entry face or distance, ignores
+/// `max_t_fp`, or never terminates on a zero direction; every walk shares one internal routine,
+/// so their agreement cannot catch it.
+/// oracle: entry faces and distances traced by hand on the 16.16 grid.
+@test
+pub fn dda_hand_traced_rays() -> Result[(), String] {
+    let w = one_voxel_world(-3, 0, 0, 9u8)
+    let west = ray_fp_from_voxels(half(0), half(0), half(0), -65536, 0, 0, 100 * 65536)
+    let (a, b, c) = all_walks(w, west)
+    for h in [a, b, c] {
+        if !hits_at(h, -3, 0, 0, FACE_PX, 9u8, 163840) {
+            return Error("ray toward -x missed voxel -3 at t = 2.5 on its +x face")
+        }
+    }
+    let short = ray_fp_from_voxels(half(0), half(0), half(0), -65536, 0, 0, 2 * 65536)
+    let (a, b, c) = all_walks(w, short)
+    for h in [a, b, c] {
+        if h.hit || h.t_fp != 2 * 65536 {
+            return Error("ray stopping at t = 2 reached voxel -3")
+        }
+    }
+    let (a, b, c) = all_walks(w, ray_fp_from_voxels(half(0), half(0), half(0), -65536, 0, 0, 0))
+    for h in [a, b, c] {
+        if h.hit {
+            return Error("zero-length ray in air reported a hit")
+        }
+    }
+    let inside = ray_fp_from_voxels(half(-3), half(0), half(0), 65536, 0, 0, 100 * 65536)
+    let (a, b, c) = all_walks(w, inside)
+    for h in [a, b, c] {
+        if !hits_at(h, -3, 0, 0, FACE_INSIDE, 9u8, 0) {
+            return Error("ray starting inside voxel -3 did not report an inside hit at t = 0")
+        }
+    }
+    let still = ray_fp_from_voxels(half(-3), half(0), half(0), 0, 0, 0, 100 * 65536)
+    let (a, b, c) = all_walks(w, still)
+    for h in [a, b, c] {
+        if !hits_at(h, -3, 0, 0, FACE_INSIDE, 9u8, 0) {
+            return Error("zero-direction ray inside voxel -3 did not report an inside hit")
+        }
+    }
+    let (
+        a,
+        b,
+        c,
+    ) = all_walks(w, ray_fp_from_voxels(half(0), half(0), half(0), 0, 0, 0, 100 * 65536))
+    for h in [a, b, c] {
+        if h.hit {
+            return Error("zero-direction ray in air reported a hit")
+        }
+    }
+    let far = one_voxel_world(0, 0, 40, 4u8)
+    let north = ray_fp_from_voxels(half(0), half(0), half(0), 0, 0, 65536, 100 * 65536)
+    let (a, b, c) = all_walks(far, north)
+    for h in [a, b, c] {
+        if !hits_at(h, 0, 0, 40, FACE_NZ, 4u8, 39 * 65536 + 32768) {
+            return Error("ray toward +z missed voxel z = 40 in the next chunk at t = 39.5")
+        }
+    }
+    let slope = ray_fp_from_voxels(half(0), half(0), half(0), 2 * 65536, 65536, 0, 100 * 65536)
+    let (a, b, c) = all_walks(one_voxel_world(3, 2, 0, 7u8), slope)
+    for h in [a, b, c] {
+        if !hits_at(h, 3, 2, 0, FACE_NY, 7u8, 98304) {
+            return Error("slope 1/2 ray missed voxel (3, 2) through its -y face at t = 1.5")
+        }
+    }
+    let (a, b, c) = all_walks(one_voxel_world(2, 0, 0, 7u8), slope)
+    for h in [a, b, c] {
+        if h.hit {
+            return Error("slope 1/2 ray hit voxel (2, 0), which it passes above")
+        }
+    }
+    Ok(())
+}

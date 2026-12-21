@@ -2,7 +2,9 @@ pkg_v1.Package(
     name: "hirsel.ai/voxel",
     version: "1.3.4",
     min_hirsel: "0.5.1",
-    description: Some("Deterministic destructible 32^3 voxel engine: L0/L1/L2 OR and AND pyramids, SIMD binary greedy meshing to Quad8/Quad4, hierarchical Amanatides-Woo DDA, 15-bit air connectivity, bounded-depth Even-Shiloach structural collapse, acoustic probes, and RLE/Flate replication."),
+    description: Some(
+        "Deterministic destructible 32^3 voxel engine: L0/L1/L2 OR and AND pyramids, SIMD binary greedy meshing to Quad8/Quad4, hierarchical Amanatides-Woo DDA, 15-bit air connectivity, bounded-depth Even-Shiloach structural collapse, acoustic probes, and RLE/Flate replication.",
+    ),
     topics: Some(["voxel", "gamedev", "meshing", "dda", "chunks"]),
     charge: ChargeV1,
     sources: [
@@ -17,25 +19,40 @@ pkg_v1.Package(
         ("wire.hirsel", "voxel"),
         ("voxel.hirsel", "voxel"),
     ],
-    dependencies: [("bitpack", Published(
-    package: "hirsel.ai/bitpack",
-    major: 1,
-    root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
-    locator: Git(url: "https://github.com/hirsel-lang/bitpack",
-        rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13", reference: None, dir: None),
-    authority: [],
-)), 
+    dependencies: [
+        (
+            "bitpack",
+            Published(
+                package: "hirsel.ai/bitpack",
+                major: 1,
+                root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/bitpack",
+                    rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [],
+            ),
+        ),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("math3d", Published(
-            package: "hirsel.ai/math3d",
-            major: 1,
-            root: "sha256:4f46cc05ede5aebb63936cccfc822dfa9d3850c1a51446b89330adfd0226b034",
-            locator: Registry("https://pkg.hirsel.ai"),
-            authority: [],
-        )),
+        (
+            "math3d",
+            Published(
+                package: "hirsel.ai/math3d",
+                major: 1,
+                root: "sha256:4f46cc05ede5aebb63936cccfc822dfa9d3850c1a51446b89330adfd0226b034",
+                locator: Registry("https://pkg.hirsel.ai"),
+                authority: [],
+            ),
+        ),
     ],
     tests: Some(Tests(
-        sources: [("laws.hirsel", "voxel")],
+        sources: [
+            ("laws.hirsel", "voxel"),
+            ("wire_laws.hirsel", "voxel"),
+            ("dda_laws.hirsel", "voxel"),
+        ],
         root_limit: Some(134217728),
         grants: [],
         runs: [],

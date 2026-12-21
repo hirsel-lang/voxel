@@ -188,6 +188,9 @@ pub fn decode_chunk_wire_into(
     let hdr = parse_chunk_wire_header(wire_data)?
     dst.rev = hdr.chunk_rev
     if hdr.codec == WIRE_CODEC_HOMOGENEOUS {
+        if hdr.homogeneous_mat == HOMO_MIXED {
+            return Error(InvalidCodec(WIRE_CODEC_HOMOGENEOUS))
+        }
         if hdr.homogeneous_mat == HOMO_AIR {
             list.fill_slice(mut dst.occ_l0, 0, list.len(dst.occ_l0), 0)
             list.fill_slice(mut dst.materials, 0, list.len(dst.materials), MAT_AIR)
