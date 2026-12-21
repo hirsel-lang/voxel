@@ -53,7 +53,7 @@ If the next pass would exhaust the 64-bit occurrence space, the step sets `occur
 
 ## Verification Laws
 
-Run `hirsel test . --locked` to verify:
+Run `hirsel test . --all --locked` to verify:
 
 - **V1**: Cross-ISA bitwise determinism (pinned SHA-256 across Cranelift, LLVM, x86_64 Linux, and aarch64 Darwin).
 - **V2**: Mesh rasterization vs brute-force exposed faces + AO; hierarchical DDA vs brute-force L0 walk. The transparent culling law covers every ordered air/opaque/transparent pair inside a chunk and across all seam axes.
