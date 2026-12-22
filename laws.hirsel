@@ -674,14 +674,13 @@ fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_
 }
 
 // ============================================================================
-// LAW V1: Cross-arch bitwise determinism (x86_64, aarch64)
+// LAW V1: Bitwise determinism against one pinned digest
 // ============================================================================
-// This SHA-256 hash pins cross-target agreement across x86_64 Linux and aarch64 Darwin. Computed on x86_64 Linux and written
-// by hand below.
+// Computed on x86_64 Linux, the only target CI runs. Any other target must produce the same digest.
 const V1_EXPECTED_SHA256: String =
     "60c4465dab6ae7984a0df6ddff2e758cdf1f0b6d35ea8acc34768b545a90cc8a"
 
-/// V1: Catches any ISA- or float-rounding divergence across x86_64/aarch64
+/// V1: Catches any ISA- or float-rounding divergence on the target that runs it
 /// by hashing a full replay of carves, collapses, DDA rays,
 /// A3 air floods, remeshes (Quad8+Quad4), A8 audio probes, and RLE+Flate wire decode.
 @test

@@ -52,6 +52,7 @@ pkg_v1.Package(
             ("laws.hirsel", "voxel"),
             ("wire_laws.hirsel", "voxel"),
             ("dda_laws.hirsel", "voxel"),
+            ("collapse_model_laws.hirsel", "voxel"),
         ],
         root_limit: Some(134217728),
         grants: [],

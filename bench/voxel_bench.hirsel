@@ -1,4 +1,5 @@
-// V4 (mesh_chunk latency) and V5 (10-simultaneous-structure collapse tick) timing harness.
+// Times `mesh_chunk` on three lone chunks (V4) and the collapse of ten towers cut in one tick (V5).
+// Fails if a mesh does not cover every exposed face or a tower does not fall whole.
 const B_MAT_GROUND: u8 = 1
 
 const B_MAT_STONE: u8 = 2
@@ -75,6 +76,53 @@ fn build_crater_chunk() -> voxel.Chunk {
     take c
 }
 
+// Voxel faces of the lone chunk that border air.
+fn exposed_faces(c: voxel.Chunk) -> u64 {
+    let steps: Inline[
+        (i32, i32, i32),
+        6,
+    ] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+    let mut faces: u64 = 0
+    for x in 0i32 .. 32i32 {
+        for y in 0i32 .. 32i32 {
+            for z in 0i32 .. 32i32 {
+                if !voxel.chunk_is_solid(c, int.narrow(x), int.narrow(y), int.narrow(z)) {
+                    continue
+                }
+                for (dx, dy, dz) in steps {
+                    let nx = x + dx
+                    let ny = y + dy
+                    let nz = z + dz
+                    let outside = nx < 0 || ny < 0 || nz < 0 || nx > 31 || ny > 31 || nz > 31
+                    if outside
+                        || !voxel.chunk_is_solid(
+                            c,
+                            int.narrow(nx),
+                            int.narrow(ny),
+                            int.narrow(nz),
+                        ) {
+                        faces += 1
+                    }
+                }
+            }
+        }
+    }
+    faces
+}
+
+fn quad_area(pass: voxel.MeshPass) -> u64 {
+    let mut area: u64 = 0
+    for q in 0u64 .. list.len(pass.quad8_bytes) / 8 {
+        let mut word: u64 = 0
+        for b in 0u64 .. 4u64 {
+            let byte: u64 = int.widen(pass.quad8_bytes[q * 8 + b])
+            word = word | (byte << (b * 8))
+        }
+        area += (((word >> 15) & 31) + 1) * (((word >> 20) & 31) + 1)
+    }
+    area
+}
+
 fn measure_mesh_chunk(
     clock: Clock,
     out: Stdout,
@@ -95,6 +143,7 @@ fn measure_mesh_chunk(
         let t1 = host.mono_ns(clock)
         list.push(mut times, t1 - t0)
     }
+    assert(quad_area(mout.opaque_pass) == exposed_faces(c))
     list.sort_ordered(mut times)
     let med_ns = times[samples / 2]
     let p99_ns = times[(samples * 99) / 100]
@@ -182,6 +231,9 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
             break
         }
     }
+    // The cut at y = 1..4 severs ten towers. Each loses y = 4..24: 17 wall layers of 52 voxels
+    // and three full 14 x 14 floors.
+    assert(total_cleared == 10u32 * (17u32 * 52u32 + 3u32 * 196u32))
     let mut sum_ns: u64 = 0
     let mut max_ns: u64 = 0
     for t in tick_times {

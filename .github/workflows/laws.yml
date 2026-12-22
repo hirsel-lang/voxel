@@ -20,7 +20,28 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
       required: |-
+        hirsel.ai/voxel@1/voxel/a1_visibility_never_false_occludes
+        hirsel.ai/voxel@1/voxel/a2_collapse_command_replay_matches_authority
+        hirsel.ai/voxel@1/voxel/a2_collapse_debris_preserves_voxel_material
+        hirsel.ai/voxel@1/voxel/a2_collapse_edit_admission_across_suspensions
+        hirsel.ai/voxel@1/voxel/a2_collapse_matches_ground_bfs
+        hirsel.ai/voxel@1/voxel/a2_debris_occurrence_exhaustion_precedes_world_mutation
+        hirsel.ai/voxel@1/voxel/a2_debris_occurrences_across_passes_and_drains
+        hirsel.ai/voxel@1/voxel/a2_large_detached_plate_budget_and_order
+        hirsel.ai/voxel@1/voxel/a2_piece_edited_twice_falls_once
+        hirsel.ai/voxel@1/voxel/a2_repeated_edits_match_voxel_model
+        hirsel.ai/voxel@1/voxel/a2_support_capacity_precedes_terrain_mutation
+        hirsel.ai/voxel@1/voxel/a3_air_connectivity_matches_brute_force
+        hirsel.ai/voxel@1/voxel/b1_box_has_solid_matches_voxel_scan
+        hirsel.ai/voxel@1/voxel/dda_hand_traced_rays
+        hirsel.ai/voxel@1/voxel/f1_fill_box_matches_per_voxel_loop
+        hirsel.ai/voxel@1/voxel/m1_y_faces_run_u_along_x
+        hirsel.ai/voxel@1/voxel/m2_ao_lands_on_each_layout_corner
+        hirsel.ai/voxel@1/voxel/m3_transparent_culling_matches_face_oracle
+        hirsel.ai/voxel@1/voxel/q1_remesh_queue_revisions_and_neighbors
+        hirsel.ai/voxel@1/voxel/v1_cross_arch_determinism
+        hirsel.ai/voxel@1/voxel/v2_mesh_occupancy_dda_agree
+        hirsel.ai/voxel@1/voxel/v3_hot_paths_zero_alloc
+        hirsel.ai/voxel@1/voxel/v6_wire_rle_flate_delta_roundtrip
         hirsel.ai/voxel@1/voxel/wire_decodes_hand_built_frames
         hirsel.ai/voxel@1/voxel/wire_refuses_malformed_frames
-        hirsel.ai/voxel@1/voxel/dda_hand_traced_rays
-      floors: '{".": 23}'

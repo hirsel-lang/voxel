@@ -18,6 +18,10 @@ const BRICK_NOT_X0: u64 = 0xFFF0FFF0FFF0FFF0
 
 const BRICK_NOT_X3: u64 = 0x0FFF0FFF0FFF0FFF
 
+const QUEUED: u8 = 1
+
+const QUEUED_LOWERING: u8 = 2
+
 const PHASE_SCAN: u8 = 0
 
 const PHASE_NOTIFY: u8 = 1
@@ -109,6 +113,7 @@ pub opaque type CollapseSolver: send {
     bucket_head: Inline[u64, 65],
     bucket_tail: Inline[u64, 65],
     bucket_len: Inline[u64, 65],
+    // 0: not queued, QUEUED, or QUEUED_LOWERING when its neighbours must be lowered too.
     in_queue: List[u8],
     support_capacity_exhausted: bool,
     in_detached: List[u8],
@@ -296,7 +301,7 @@ fn bucket_push(mut s: CollapseSolver, lvl: u64, node_id: u32) noalloc {
         tail + 1
     }
     s.bucket_len[lvl] += 1
-    s.in_queue[nidx] = 1
+    s.in_queue[nidx] = QUEUED
     if lvl < s.cur_level {
         s.cur_level = lvl
     }
@@ -324,6 +329,43 @@ fn bucket_pop(mut s: CollapseSolver, lvl: u64) -> u32 noalloc {
     let nidx: u64 = int.widen(id)
     s.in_queue[nidx] = 0
     id
+}
+
+/// Give each neighbour that `node_id` supports by a shorter path its lower level, and queue it to
+/// pass the change on. Only added voxels shorten a path.
+fn lower_neighbors(mut s: CollapseSolver, node_id: u32) noalloc {
+    let node = s.nodes[int.widen(node_id)]
+    let next = node.level + 1u16
+    if next > s.max_depth {
+        return
+    }
+    for d_u in 0u64 .. 6u64 {
+        let face = node.faces[d_u]
+        if face == 0 {
+            continue
+        }
+        let d: u8 = int.truncate(d_u)
+        let (
+            nslot,
+            nbi,
+        ) = neighbor_brick_fast(s.chunk_neighbors, node.chunk_slot, node.brick_idx, d)
+        if nslot == NO_NODE {
+            continue
+        }
+        let opp_u: u64 = int.widen(opposite_face(d))
+        let mut nb_id = s.brick_heads[brick_head_index(nslot, nbi)]
+        while nb_id != NO_NODE {
+            let nb_idx: u64 = int.widen(nb_id)
+            let nb = s.nodes[nb_idx]
+            if nb.alive && next < nb.level && next <= nb.max_span && (face & nb.faces[opp_u]) != 0 {
+                s.nodes[nb_idx].level = next
+                s.nodes[nb_idx].parent_node = node_id
+                bucket_push(mut s, int.widen(next), nb_id)
+                s.in_queue[nb_idx] = QUEUED_LOWERING
+            }
+            nb_id = nb.next_in_brick
+        }
+    }
 }
 
 fn mark_detached(mut s: CollapseSolver, node_id: u32) noalloc {
@@ -740,6 +782,8 @@ fn notify_brick_inner(mut s: CollapseSolver, a: NotifyArgs) -> bool noalloc {
             new_head = nid
             if init_lvl == UNREACHABLE_LEVEL {
                 mark_detached(mut s, nid)
+            } else {
+                lower_neighbors(mut s, nid)
             }
         }
     }
@@ -747,7 +791,8 @@ fn notify_brick_inner(mut s: CollapseSolver, a: NotifyArgs) -> bool noalloc {
     true
 }
 
-/// Notify the Even-Shiloach tree that brick `(bx, by, bz)` in chunk `coord` was modified by a carve.
+/// Notify the Even-Shiloach tree that brick `(bx, by, bz)` in chunk `coord` was changed by
+/// a cut or by added voxels.
 /// Includes the <50 ns intra-brick fast path. Runs with ZERO heap allocations under `bound bytes 0`.
 pub fn collapse_notify_brick_carved(
     mut solver: CollapseSolver,
@@ -805,7 +850,7 @@ pub fn collapse_notify_brick_carved(
     notify_brick_inner(mut solver, args)
 }
 
-/// Notify all bricks overlapping a carved bounding box `[x0..x1) x [y0..y1) x [z0..z1)`.
+/// Notify all bricks overlapping a changed bounding box `[x0..x1) x [y0..y1) x [z0..z1)`.
 pub fn collapse_notify_box_carved(
     mut solver: CollapseSolver,
     w: World,
@@ -912,16 +957,23 @@ fn es_maintain(mut s: CollapseSolver, mut left: u64) -> bool noalloc {
             let _ = bucket_pop(mut s, s.cur_level)
             continue
         }
+        let lowering = s.in_queue[vidx] == QUEUED_LOWERING
         if vnode.grounded {
             s.nodes[vidx].level = 0
             s.nodes[vidx].parent_node = NO_NODE
             let _ = bucket_pop(mut s, s.cur_level)
+            if lowering {
+                lower_neighbors(mut s, v)
+            }
             continue
         }
         if vnode.parent_node != NO_NODE {
             let p = s.nodes[int.widen(vnode.parent_node)]
             if p.alive && p.level < vnode.level {
                 let _ = bucket_pop(mut s, s.cur_level)
+                if lowering {
+                    lower_neighbors(mut s, v)
+                }
                 continue
             }
         }
@@ -962,6 +1014,9 @@ fn es_maintain(mut s: CollapseSolver, mut left: u64) -> bool noalloc {
             s.nodes[vidx].parent_node = witness_id
             s.nodes[vidx].level = witness_lvl + 1u16
             let _ = bucket_pop(mut s, s.cur_level)
+            if lowering {
+                lower_neighbors(mut s, v)
+            }
         } else {
             let _ = bucket_pop(mut s, s.cur_level)
             let cap_lvl = if vnode.max_span < s.max_depth {
@@ -982,6 +1037,9 @@ fn es_maintain(mut s: CollapseSolver, mut left: u64) -> bool noalloc {
             if next_lvl != UNREACHABLE_LEVEL && next_lvl <= cap_lvl {
                 s.nodes[vidx].level = next_lvl
                 bucket_push(mut s, int.widen(next_lvl), v)
+                if lowering {
+                    s.in_queue[vidx] = QUEUED_LOWERING
+                }
             } else {
                 s.nodes[vidx].level = UNREACHABLE_LEVEL
                 mark_detached(mut s, v)
@@ -1275,9 +1333,11 @@ pub fn collapse_step(
         if solver.phase == PHASE_FILTER {
             let id = solver.detached[i]
             let index: u64 = int.widen(id)
+            // A node freed and reused within one pass is listed twice.
+            let listed = solver.in_detached[index] != 0
             solver.in_detached[index] = 0
             let node = solver.nodes[index]
-            if node.alive && node.level == UNREACHABLE_LEVEL {
+            if listed && node.alive && node.level == UNREACHABLE_LEVEL {
                 assert(list.push_within(
                     mut solver.finalize.rows,
                     SortEntry(id, key: node_sort_key(node)),

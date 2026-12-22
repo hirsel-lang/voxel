@@ -1,0 +1,440 @@
+// Collapse and carve laws against a model that keeps one material byte per voxel and works out
+// support by walking voxels.
+const MODEL_LO: i32 = -32
+
+const MODEL_SIDE: i32 = 64
+
+const MODEL_DEPTH: u16 = 20
+
+fn model_at(x: i32, y: i32, z: i32) -> Option[u64] {
+    let lx = x - MODEL_LO
+    let ly = y - MODEL_LO
+    let lz = z - MODEL_LO
+    if lx < 0 || ly < 0 || lz < 0 || lx >= MODEL_SIDE || ly >= MODEL_SIDE || lz >= MODEL_SIDE {
+        return None
+    }
+    Some(int.narrow((ly * MODEL_SIDE + lx) * MODEL_SIDE + lz))
+}
+
+fn model_pos(i: u64) -> (i32, i32, i32) {
+    let side: u64 = int.narrow(MODEL_SIDE)
+    let x: i32 = int.narrow(i / side % side)
+    let y: i32 = int.narrow(i / (side * side))
+    let z: i32 = int.narrow(i % side)
+    (x + MODEL_LO, y + MODEL_LO, z + MODEL_LO)
+}
+
+const MODEL_STEPS: Inline[
+    (i32, i32, i32),
+    6,
+] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+/// Remove every voxel without support. Voxels joined inside one 4x4x4 brick form a piece. A
+/// piece rests at level 0 if it holds a voxel at or below `ground_y` or of a grounded material,
+/// otherwise one level above the lowest piece it touches in another brick. It stands only while
+/// that level is within `MODEL_DEPTH` and the longest span among its materials.
+/// Returns how many voxels fell.
+fn model_settle(mut cells: List[u8], ground_y: i32, mats: MaterialTable) -> u64 {
+    let n = list.len(cells)
+    let mut piece: List[u32] = list.with_capacity(n)
+    list.fill(mut piece, n, 0u32)
+    // Piece 0 is air.
+    let mut members: List[List[u32]] = list.new()
+    list.push(mut members, list.new())
+    let mut span: List[u32] = list.new()
+    list.push(mut span, 0u32)
+    let mut level: List[u32] = list.new()
+    list.push(mut level, 0u32)
+    let mut rows: List[u32] = list.new()
+    let unreached = 1000u32
+    for start in 0u64 .. n {
+        if cells[start] == MAT_AIR || piece[start] != 0u32 {
+            continue
+        }
+        let id: u32 = int.truncate(list.len(members))
+        let mut own: List[u32] = list.new()
+        list.push(mut own, int.truncate(start))
+        piece[start] = id
+        let mut longest = 0u32
+        let mut grounded = false
+        let mut head = 0u64
+        while head < list.len(own) {
+            let i: u64 = int.widen(own[head])
+            head += 1u64
+            let (x, y, z) = model_pos(i)
+            let m: u64 = int.widen(cells[i])
+            let reach: u32 = int.widen(mats.span_bricks[m])
+            if reach > longest {
+                longest = reach
+            }
+            if y <= ground_y || mats.is_grounded[m] {
+                grounded = true
+            }
+            for (dx, dy, dz) in MODEL_STEPS {
+                let same_brick = (x + dx) >> 2i32 == x >> 2i32
+                    && (y + dy) >> 2i32 == y >> 2i32
+                    && (z + dz) >> 2i32 == z >> 2i32
+                if !same_brick {
+                    continue
+                }
+                if let Some(j) = model_at(x + dx, y + dy, z + dz) {
+                    if cells[j] != MAT_AIR && piece[j] == 0u32 {
+                        piece[j] = id
+                        list.push(mut own, int.truncate(j))
+                    }
+                }
+            }
+        }
+        list.push(mut members, take own)
+        list.push(mut span, longest)
+        if grounded {
+            list.push(mut level, 0u32)
+            list.push(mut rows, id)
+        } else {
+            list.push(mut level, unreached)
+        }
+    }
+    let depth: u32 = int.widen(MODEL_DEPTH)
+    let mut head = 0u64
+    while head < list.len(rows) {
+        let at: u64 = int.widen(rows[head])
+        head += 1u64
+        let next = level[at] + 1u32
+        for k in 0u64 .. list.len(members[at]) {
+            let (x, y, z) = model_pos(int.widen(members[at][k]))
+            for (dx, dy, dz) in MODEL_STEPS {
+                if let Some(j) = model_at(x + dx, y + dy, z + dz) {
+                    let other: u64 = int.widen(piece[j])
+                    if other != 0u64
+                        && level[other] == unreached
+                        && next <= span[other]
+                        && next <= depth {
+                        level[other] = next
+                        list.push(mut rows, piece[j])
+                    }
+                }
+            }
+        }
+    }
+    let mut fell = 0u64
+    for i in 0u64 .. n {
+        if level[int.widen(piece[i])] == unreached {
+            cells[i] = MAT_AIR
+            fell += 1u64
+        }
+    }
+    fell
+}
+
+/// A slab at the bottom, then posts and beams of random material and thickness that start
+/// anywhere above it, in all eight chunks around the origin.
+fn model_scene(mut rng: u64) -> List[u8] {
+    let n: u64 = int.narrow(MODEL_SIDE * MODEL_SIDE * MODEL_SIDE)
+    let mut cells: List[u8] = list.with_capacity(n)
+    list.fill(mut cells, n, MAT_AIR)
+    for i in 0u64 .. n {
+        let (_, y, _) = model_pos(i)
+        if y < MODEL_LO + 2 {
+            cells[i] = TEST_MAT_STONE
+        }
+    }
+    for _ in 0u64 .. 90u64 {
+        let axis = rand_in(mut rng, 0, 3)
+        let long = rand_in(mut rng, 12, 60)
+        let x0 = rand_in(mut rng, MODEL_LO, 30)
+        let z0 = rand_in(mut rng, MODEL_LO, 30)
+        let y0 = if axis == 1 {
+            MODEL_LO + 2
+        } else {
+            rand_in(mut rng, MODEL_LO + 4, 24)
+        }
+        let thick = rand_in(mut rng, 1, 4)
+        let mat: u8 = int.narrow(rand_in(mut rng, 2, 7))
+        let (lx, ly, lz) = if axis == 0 {
+            (long, thick, thick)
+        } else if axis == 1 {
+            (thick, long, thick)
+        } else {
+            (thick, thick, long)
+        }
+        for y in y0 .. y0 + ly {
+            for x in x0 .. x0 + lx {
+                for z in z0 .. z0 + lz {
+                    if let Some(i) = model_at(x, y, z) {
+                        cells[i] = mat
+                    }
+                }
+            }
+        }
+    }
+    cells
+}
+
+fn model_world(cells: List[u8]) -> World {
+    let mut w = world_new()
+    for c in 0i32 .. 8i32 {
+        add_mixed_chunk(
+            mut w,
+            ChunkCoord(x: (c & 1i32) - 1, y: ((c >> 1i32) & 1i32) - 1, z: (c >> 2i32) - 1),
+        )
+    }
+    for i in 0u64 .. list.len(cells) {
+        if cells[i] != MAT_AIR {
+            let (x, y, z) = model_pos(i)
+            let _ = world_set_voxel(mut w, x, y, z, cells[i])
+        }
+    }
+    w
+}
+
+type ModelRun: send {
+    cells: List[u8],
+    world: World,
+    solver: CollapseSolver,
+    mats: MaterialTable,
+    rng: u64,
+    fell: u64,
+    falls: u64,
+}
+
+fn model_run(seed: u64) -> ModelRun {
+    let mats = test_materials()
+    let mut rng = seed
+    let cells = model_scene(mut rng)
+    let world = model_world(cells)
+    let solver = collapse_solver_new(world, MODEL_LO, MODEL_DEPTH, 8192, 4096, mats)
+    ModelRun(
+        cells: take cells,
+        world: take world,
+        solver: take solver,
+        mats,
+        rng,
+        fell: 0u64,
+        falls: 0u64,
+    )
+}
+
+/// Let the solver finish in calls of `budget` units and compare every voxel with the model.
+fn model_finish(mut run: ModelRun, budget: u64) {
+    let mut carves: List[VoxelCarveCmd] = list.with_capacity(4096)
+    let mut debris: List[DebrisSpawnCmd] = list.with_capacity(65536)
+    let mut fell = 0u64
+    loop {
+        let res = collapse_step(
+            mut run.solver,
+            mut run.world,
+            budget,
+            16u32,
+            mut carves,
+            mut debris,
+        )
+        assert(!res.support_capacity_exhausted)
+        fell += int.widen(res.cleared_voxels)
+        list.clear(mut carves)
+        list.clear(mut debris)
+        if res.converged {
+            break
+        }
+    }
+    let expected = model_settle(mut run.cells, MODEL_LO, run.mats)
+    assert(fell == expected)
+    for i in 0u64 .. list.len(run.cells) {
+        let (x, y, z) = model_pos(i)
+        assert(world_material(run.world, x, y, z) == run.cells[i])
+    }
+    run.fell += fell
+    if fell > 0u64 {
+        run.falls += 1u64
+    }
+}
+
+/// Cut a sphere, a box or a brick, or fill a box, at a random place.
+fn model_edit(mut run: ModelRun) {
+    let x = rand_in(mut run.rng, MODEL_LO - 3, 32)
+    let y = rand_in(mut run.rng, MODEL_LO + 2, 20)
+    let z = rand_in(mut run.rng, MODEL_LO - 3, 32)
+    let kind = rand_in(mut run.rng, 0, 4)
+    let r = rand_in(mut run.rng, 2, 9)
+    let dx = rand_in(mut run.rng, 1, 24)
+    let dy = rand_in(mut run.rng, 1, 6)
+    let dz = rand_in(mut run.rng, 1, 24)
+    let fill: u8 = int.narrow(rand_in(mut run.rng, 2, 7))
+    let mut changed = 0u64
+    for i in 0u64 .. list.len(run.cells) {
+        let (vx, vy, vz) = model_pos(i)
+        let inside = if kind == 0 {
+            (vx - x) * (vx - x) + (vy - y) * (vy - y) + (vz - z) * (vz - z) <= r * r
+        } else if kind == 1 {
+            vx >> 2i32 == x >> 2i32 && vy >> 2i32 == y >> 2i32 && vz >> 2i32 == z >> 2i32
+        } else {
+            vx >= x && vx < x + dx && vy >= y && vy < y + dy && vz >= z && vz < z + dz
+        }
+        if inside {
+            let mat = if kind == 3 {
+                fill
+            } else {
+                MAT_AIR
+            }
+            if run.cells[i] != mat {
+                run.cells[i] = mat
+                changed += 1u64
+            }
+        }
+    }
+    if kind == 3 {
+        let mut set = 0u64
+        for vy in y .. y + dy {
+            for vx in x .. x + dx {
+                for vz in z .. z + dz {
+                    if option.is_some(model_at(vx, vy, vz))
+                        && world_set_voxel(mut run.world, vx, vy, vz, fill) {
+                        set += 1u64
+                    }
+                }
+            }
+        }
+        assert(set == changed)
+    } else {
+        let cmd = if kind == 0 {
+            make_sphere_carve_cmd(int.narrow(x), int.narrow(y), int.narrow(z), int.narrow(r), 0u16)
+        } else if kind == 1 {
+            let brick = ((z >> 2i32) & 7i32) * 64 + ((y >> 2i32) & 7i32) * 8 + ((x >> 2i32) & 7i32)
+            make_brick_clear_cmd(
+                int.narrow(x >> 5i32),
+                int.narrow(y >> 5i32),
+                int.narrow(z >> 5i32),
+                int.narrow(brick),
+                0u16,
+            )
+        } else {
+            make_box_carve_cmd(
+                int.narrow(x),
+                int.narrow(y),
+                int.narrow(z),
+                int.narrow(dx),
+                int.narrow(dy),
+                int.narrow(dz),
+                0u16,
+            )
+        }
+        assert(int.widen(apply_carve_cmd(mut run.world, cmd)) == changed)
+    }
+    let (x0, y0, z0, x1, y1, z1) = if kind == 0 {
+        (x - r, y - r, z - r, x + r + 1, y + r + 1, z + r + 1)
+    } else if kind == 1 {
+        (x, y, z, x + 1, y + 1, z + 1)
+    } else {
+        (x, y, z, x + dx, y + dy, z + dz)
+    }
+    collapse_notify_box_carved(mut run.solver, run.world, x0, y0, z0, x1, y1, z1, run.mats)
+}
+
+/// Collapse model law: random structures are cut and extended, sometimes while the solver is
+/// still working through earlier edits. Once it finishes, the world holds exactly the voxels the
+/// model keeps, whether it worked in one call or a few units at a time.
+/// Catches: a supported voxel that falls, also after an added voxel shortened its path to the
+/// ground; an unsupported one that stays; a span or depth limit off by one; a brick edited twice
+/// in one pass that is released twice; a cut that misses or overruns its shape at a negative
+/// coordinate or a chunk border.
+@test
+fn a2_repeated_edits_match_voxel_model() -> Result[(), ()] {
+    let mut stood = 0u64
+    let mut fell = 0u64
+    let mut falls = 0u64
+    for scene in 0u64 .. 4u64 {
+        let mut run = model_run(0xC0117A95Eu64 + (scene >> 1u64) * 7919u64)
+        let whole = scene % 2u64 == 0u64
+        for round in 0u64 .. 18u64 {
+            let budget = if whole {
+                100000000u64
+            } else {
+                1u64 + round * 3u64
+            }
+            model_finish(mut run, budget)
+            for _ in 0i32 .. rand_in(mut run.rng, 1, 5) {
+                model_edit(mut run)
+                if !whole {
+                    let mut carves: List[VoxelCarveCmd] = list.with_capacity(0)
+                    let mut debris: List[DebrisSpawnCmd] = list.with_capacity(0)
+                    let _ = collapse_step(
+                        mut run.solver,
+                        mut run.world,
+                        budget,
+                        16u32,
+                        mut carves,
+                        mut debris,
+                    )
+                    if collapse_edit_status(run.solver) == Finalizing {
+                        break
+                    }
+                }
+            }
+        }
+        model_finish(mut run, 1000u64)
+        falls += run.falls
+        fell += run.fell
+        for i in 0u64 .. list.len(run.cells) {
+            let (_, y, _) = model_pos(i)
+            if y >= MODEL_LO + 2 && run.cells[i] != MAT_AIR {
+                stood += 1u64
+            }
+        }
+    }
+    // The edits must bring pieces down and leave structures above the slab standing.
+    assert(falls > 20u64 && fell > 1000u64 && stood > 1000u64)
+    Ok(())
+}
+
+fn set_post(mut w: World, mut s: CollapseSolver, x: i32, mats: MaterialTable) {
+    for y in 1i32 .. 12i32 {
+        for dx in 0i32 .. 2i32 {
+            for z in 0i32 .. 2i32 {
+                assert(world_set_voxel(mut w, x + dx, y, z, TEST_MAT_METAL))
+            }
+        }
+    }
+    collapse_notify_box_carved(mut s, w, x, 1, 0, x + 2, 12, 2, mats)
+}
+
+fn cut_box(mut w: World, mut s: CollapseSolver, min: VoxelCoord, max: VoxelCoord) {
+    let mats = test_materials()
+    let _ = carve_box(mut w, min.x, min.y, min.z, max.x, max.y, max.z)
+    collapse_notify_box_carved(mut s, w, min.x, min.y, min.z, max.x, max.y, max.z, mats)
+}
+
+/// The top of a 2x2 post is cut loose and then loses two single voxels in the same pass, so it
+/// falls as one piece of 14 voxels. Two posts are then set, and only the one cut at its middle
+/// brick loses its top 16 voxels.
+/// Catches: a brick edited twice while unsupported whose node is released twice, so that two
+/// later bricks share one node.
+@test
+fn a2_piece_edited_twice_falls_once() -> Result[(), ()] {
+    let mats = test_materials()
+    let mut w = world_new()
+    add_mixed_chunk(mut w, ChunkCoord(x: 0, y: 0, z: 0))
+    for x in 0i32 .. 32i32 {
+        for z in 0i32 .. 4i32 {
+            let _ = world_set_voxel(mut w, x, 0, z, TEST_MAT_GROUND)
+        }
+    }
+    let mut s = collapse_solver_new(w, 0, 32u16, 64, 64, mats)
+    set_post(mut w, mut s, 0, mats)
+    let mut carves: List[VoxelCarveCmd] = list.with_capacity(64)
+    let mut debris: List[DebrisSpawnCmd] = list.with_capacity(256)
+    let stands = collapse_step(mut s, mut w, 10000, 16u32, mut carves, mut debris)
+    assert(stands.converged && stands.cleared_voxels == 0u32)
+    cut_box(mut w, mut s, VoxelCoord(x: 0, y: 4, z: 0), VoxelCoord(x: 4, y: 8, z: 4))
+    cut_box(mut w, mut s, VoxelCoord(x: 0, y: 8, z: 0), VoxelCoord(x: 1, y: 9, z: 1))
+    cut_box(mut w, mut s, VoxelCoord(x: 1, y: 8, z: 0), VoxelCoord(x: 2, y: 9, z: 1))
+    let top = collapse_step(mut s, mut w, 10000, 16u32, mut carves, mut debris)
+    assert(top.converged && top.detached_components == 1u32 && top.cleared_voxels == 14u32)
+    set_post(mut w, mut s, 8, mats)
+    set_post(mut w, mut s, 16, mats)
+    let posts = collapse_step(mut s, mut w, 10000, 16u32, mut carves, mut debris)
+    assert(posts.converged && posts.cleared_voxels == 0u32)
+    cut_box(mut w, mut s, VoxelCoord(x: 8, y: 4, z: 0), VoxelCoord(x: 12, y: 8, z: 4))
+    let last = collapse_step(mut s, mut w, 10000, 16u32, mut carves, mut debris)
+    assert(last.converged && last.detached_components == 1u32 && last.cleared_voxels == 16u32)
+    assert(!world_is_solid(w, 8, 8, 0) && world_is_solid(w, 16, 11, 0))
+    Ok(())
+}

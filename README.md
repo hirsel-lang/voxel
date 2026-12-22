@@ -43,6 +43,8 @@ mesher's traversal order.
 
 ## Servicing structural collapse
 
+Notify the solver with `collapse_notify_box_carved` or `collapse_notify_brick_carved` after cutting or adding voxels. An added voxel that shortens a structure's path to the ground lowers the support levels behind it, so longer spans hold from then on.
+
 Call `collapse_edit_status(solver)` before changing terrain occupancy or materials and notifying the solver. `EditsAllowed` covers an idle solver and suspended support maintenance. `Finalizing` covers all detached-component processing, including calls with no output. Hold edits and notifications until finalization converges. Both phases can report `CollapseTickResult.suspended = true`.
 
 Keep the same world and cluster limit while resuming finalization and drain each call's carve and debris outputs in order. If `output_full` is true, the next component is untouched. Resume with enough space for its whole output.
@@ -55,10 +57,10 @@ If the next pass would exhaust the 64-bit occurrence space, the step sets `occur
 
 Run `hirsel test . --all --locked` to verify:
 
-- **V1**: Cross-ISA bitwise determinism (pinned SHA-256 across x86_64 Linux and aarch64 Darwin).
+- **V1**: Bitwise determinism (one pinned SHA-256, checked on x86_64 Linux; CI has no aarch64 runner).
 - **V2**: Mesh rasterization vs brute-force exposed faces + AO; hierarchical DDA vs brute-force L0 walk. The transparent culling law covers every ordered air/opaque/transparent pair inside a chunk and across all seam axes.
 - **A1**: Visibility and audio queries never false-occlude on partially solid OR bricks.
-- **A2**: Collapse matches brute-force ground BFS (including split bricks and disjoint touching faces) across multi-tick work-budget suspension. Each debris command retains the material of its cleared voxel.
+- **A2**: Collapse matches brute-force ground BFS (including split bricks and disjoint touching faces) across multi-tick work-budget suspension. Random structures in eight chunks, repeatedly cut and extended, keep exactly the voxels that a voxel-by-voxel support model keeps. Each debris command retains the material of its cleared voxel.
 - **F1**: `world_fill_box` leaves L0, materials, every mip level and solid sides equal to a per-voxel `world_set_voxel` loop over random boxes crossing chunk and brick borders.
 - **B1**: `world_box_has_solid` equals an OR of `world_is_solid` over every voxel of random, empty and single-voxel boxes, including boxes that cross chunk borders.
 - **A3**: 15-bit face-pair air connectivity matches brute-force per-pair flood, and visibility BFS respects sealed walls.
