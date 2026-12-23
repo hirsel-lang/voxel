@@ -30,9 +30,7 @@ const PHASE_FILTER: u8 = 2
 
 const PHASE_SORT: u8 = 3
 
-const PHASE_HASH: u8 = 4
-
-const PHASE_EMIT: u8 = 5
+const PHASE_EMIT: u8 = 4
 
 type SortEntry: send {
     id: u32,
@@ -49,7 +47,6 @@ type Finalization: send {
     cluster_start: u64,
     cluster_end: u64,
     cluster_limit: u64,
-    cluster_hash: u32,
     cluster_emitted: bool,
 }
 
@@ -645,7 +642,6 @@ pub fn collapse_solver_new(
             cluster_start: 0,
             cluster_end: 0,
             cluster_limit: 1,
-            cluster_hash: 0,
             cluster_emitted: false,
         ),
         cur_level: 0,
@@ -1115,7 +1111,6 @@ fn merge_detached_row(mut f: Finalization) noalloc {
 fn begin_cluster(mut f: Finalization) noalloc {
     f.cluster_start = f.cursor
     f.cluster_end = f.cursor + smaller(f.cluster_limit, list.len(f.rows) - f.cursor)
-    f.cluster_hash = 0x811C9DC5u32
     f.cluster_emitted = false
 }
 
@@ -1195,7 +1190,6 @@ fn emit_component_debris(
     c: Chunk,
     node: SupportNode,
     bits: u64,
-    cluster_hash: u32,
     cluster_occurrence: u64,
     vel_packed: u16,
     mut out_debris: List[DebrisSpawnCmd],
@@ -1210,7 +1204,6 @@ fn emit_component_debris(
         let z = ((bi >> 6) << 2) + (bit & 3)
         let cmd = DebrisSpawnCmd(
             cluster_occurrence,
-            cluster_hash,
             x: int.truncate((node.chunk_coord.x << 5i32) + (int.narrow(x) : i32)),
             y: int.truncate((node.chunk_coord.y << 5i32) + (int.narrow(y) : i32)),
             z: int.truncate((node.chunk_coord.z << 5i32) + (int.narrow(z) : i32)),
@@ -1223,8 +1216,8 @@ fn emit_component_debris(
 
 /// Advances support and finalization within one shared work budget. One unit
 /// scans a support bucket entry, notifies one face, filters one detached
-/// candidate, copies one merge row, hashes one cluster member, or services one
-/// component (at most 64 debris commands and eight carve commands).
+/// candidate, copies one merge row, or services one component (at most 64
+/// debris commands and eight carve commands).
 ///
 /// Finalization starts after the support queue drains. Keep the same world and
 /// cluster limit until convergence and finish finalization before editing
@@ -1306,11 +1299,6 @@ pub fn collapse_step(
                 break
             }
             begin_cluster(mut solver.finalize)
-            solver.phase = PHASE_HASH
-            continue
-        }
-        if solver.phase == PHASE_HASH && i == solver.finalize.cluster_end {
-            solver.finalize.cursor = solver.finalize.cluster_start
             solver.phase = PHASE_EMIT
             continue
         }
@@ -1323,7 +1311,6 @@ pub fn collapse_step(
                 break
             }
             begin_cluster(mut solver.finalize)
-            solver.phase = PHASE_HASH
             continue
         }
         if left == 0 {
@@ -1346,12 +1333,6 @@ pub fn collapse_step(
             solver.finalize.cursor += 1
         } else if solver.phase == PHASE_SORT {
             merge_detached_row(mut solver.finalize)
-        } else if solver.phase == PHASE_HASH {
-            let key: u32 = int.truncate(solver.finalize.rows[i].key)
-            solver
-                .finalize
-                .cluster_hash = int.wrapping_mul(solver.finalize.cluster_hash ^ key, 0x01000193u32)
-            solver.finalize.cursor += 1
         } else {
             let id = solver.finalize.rows[i].id
             let node = solver.nodes[int.widen(id)]
@@ -1383,7 +1364,6 @@ pub fn collapse_step(
                     w.chunks[slot],
                     node,
                     bits,
-                    solver.finalize.cluster_hash,
                     solver.last_occurrence,
                     vel,
                     mut out_debris,

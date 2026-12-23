@@ -30,10 +30,9 @@ pub type VoxelCarveCmd: key + send + cross + codec {
 
 /// Debris from one voxel cleared by structural collapse. The coordinates and
 /// material ID come from that voxel. Each emitted group has a unique, increasing
-/// occurrence in one solver lifetime. The content hash can collide.
+/// occurrence in one solver lifetime.
 pub type DebrisSpawnCmd: key + send + cross + codec {
     cluster_occurrence: u64,
-    cluster_hash: u32,
     x: i16,
     y: i16,
     z: i16,

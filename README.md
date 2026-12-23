@@ -49,9 +49,9 @@ Call `collapse_edit_status(solver)` before changing terrain occupancy or materia
 
 Keep the same world and cluster limit while resuming finalization and drain each call's carve and debris outputs in order. If `output_full` is true, the next component is untouched. Resume with enough space for its whole output.
 
-`DebrisSpawnCmd.cluster_occurrence` starts at 1 and increases once per emitted group for the lifetime of a `CollapseSolver`. Group members share the occurrence across calls and drains. Use the solver lifetime together with that number if debris from several solvers or a recreated solver can coexist. `cluster_hash` is the old 32-bit content label. Its value and the content digest from `hash_debris_cmd_into` can repeat.
+`DebrisSpawnCmd.cluster_occurrence` starts at 1 and increases once per emitted group for the lifetime of a `CollapseSolver`. Group members share the occurrence across calls and drains. Use the solver lifetime together with that number if debris from several solvers or a recreated solver can coexist. The content digest from `hash_debris_cmd_into` leaves out the occurrence and can repeat.
 
-If the next pass would exhaust the 64-bit occurrence space, the step sets `occurrence_exhausted` before it clears terrain or appends output for that pass. Resume with a new solver and a new occurrence namespace. The `DebrisSpawnCmd` codec and value layout changed. Rebuild consumers that use the packed descriptor and use `cluster_occurrence` for spawn accounting. The voxel carve and chunk wire formats stay unchanged.
+If the next pass would exhaust the 64-bit occurrence space, the step sets `occurrence_exhausted` before it clears terrain or appends output for that pass. Resume with a new solver and a new occurrence namespace. Use `cluster_occurrence` for spawn accounting.
 
 ## Verification Laws
 
