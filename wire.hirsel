@@ -1,5 +1,5 @@
 // Replication: RLE + Raw Flate (level 1) and XOR delta chunk wire encoding/decoding
-// for fast late-join streaming (PROSPECT §5).
+// for fast late-join streaming.
 // Fused RLE decode into preallocated Chunk runs with ZERO heap allocations under `bound bytes 0`.
 pub const WIRE_HEADER_BYTES: u64 = 12
 

@@ -1,5 +1,3 @@
-// Laws for hirsel.ai/voxel.
-// Each law names the bug class it catches and checks against an independent oracle.
 // Test-only material ids (the library itself defines only MAT_AIR = 0 and MaterialTable).
 const TEST_MAT_GROUND: u8 = 1
 
@@ -55,7 +53,6 @@ fn add_air_chunk(mut w: World, coord: ChunkCoord) {
     let _ = world_set_chunk(mut w, coord, take c)
 }
 
-// --- Independent oracles ---
 type MeshOracle {
     use_world: bool,
     coord: ChunkCoord,
@@ -635,7 +632,6 @@ fn oracle_occlusion_l0(
     (count, weight)
 }
 
-// --- Helper scene builders ---
 fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_wall: u8) {
     let mut x = ox
     while x < ox + width {
@@ -673,14 +669,11 @@ fn build_structure(mut w: World, ox: i32, oz: i32, width: i32, height: i32, mat_
     }
 }
 
-// ============================================================================
-// LAW V1: Bitwise determinism against one pinned digest
-// ============================================================================
-// Computed on x86_64 Linux, the only target CI runs. Any other target must produce the same digest.
+// Every target must produce this digest. CI runs x86-64 Linux and arm64 macOS.
 const V1_EXPECTED_SHA256: String =
     "60fd72c85ea3f518cba799326a163b11f7b4299d962a663677c41ed970d3f8bb"
 
-/// V1: Catches any ISA- or float-rounding divergence on the target that runs it
+/// V1: Catches any ISA- or float-rounding divergence between targets
 /// by hashing a full replay of carves, collapses, DDA rays,
 /// A3 air floods, remeshes (Quad8+Quad4), A8 audio probes, and RLE+Flate wire decode.
 @test
@@ -973,9 +966,6 @@ fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// LAW V2: Mesh, occupancy and hierarchical DDA agree with brute-force oracles
-// ============================================================================
 /// V2: Catches greedy meshing omissions/overlaps/AO errors and hierarchical DDA mismatches
 /// against independent brute-force face rasterization and voxel-by-voxel L0 walking.
 @test
@@ -984,7 +974,7 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let mut mscratch = mesher_scratch_new()
     let mut mout = mesh_output_new(32768, 0)
     let empty_w = world_new()
-    // Case 1: 3D checkerboard in 16^3 subvolume (worst-case zero greedy merge, max faces).
+    // 3D checkerboard in 16^3 subvolume (worst-case zero greedy merge, max faces).
     let mut chk = chunk_mixed_empty()
     for y in 0u64 .. 16u64 {
         for x in 0u64 .. 16u64 {
@@ -1002,7 +992,7 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
         transparent_ids: [0, 0],
     )
     verify_mesh_against_oracle(chk, empty_w, isolated, Opaque, mout.opaque_pass)
-    // Case 2: Hollow sphere + blast craters + multiple materials & damage tiers.
+    // Hollow sphere + blast craters + multiple materials & damage tiers.
     let mut crater = chunk_mixed_empty()
     for y in 0u64 .. 32u64 {
         for x in 0u64 .. 32u64 {
@@ -1030,7 +1020,7 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let _ = carve_box_chunk(mut crater, 14, 0, 14, 18, 32, 18)
     mesh_chunk(crater, mats, true, mut mscratch, mut mout)
     verify_mesh_against_oracle(crater, empty_w, isolated, Opaque, mout.opaque_pass)
-    // Case 3: Cross-chunk boundary carves with 26-neighbor AO and culling.
+    // Cross-chunk boundary carves with 26-neighbor AO and culling.
     let mut w = world_new()
     for cy in 0i32 .. 2i32 {
         for cx in 0i32 .. 2i32 {
@@ -1060,7 +1050,7 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     let c111 = ChunkCoord(x: 1, y: 1, z: 1)
     mesh_world_chunk(w, c111, mats, true, mut mscratch, mut mout)
     verify_world_mesh_against_oracle(w, c111, [0, 0], mout)
-    // Part B: Hierarchical DDA vs plain voxel-by-voxel L0 walk across all 8 octants.
+    // Hierarchical DDA vs plain voxel-by-voxel L0 walk across all 8 octants.
     let mut rng: u64 = 0x0123456789ABCDEFu64
     let mut hier_steps: u64 = 0
     let mut brute_steps: u64 = 0
@@ -1159,9 +1149,6 @@ fn v2_mesh_occupancy_dda_agree() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// LAW A1: Visibility and audio queries never false-occlude on OR bricks
-// ============================================================================
 /// A1: Catches the "hidden in plain sight" bug where a visibility or audio ray
 /// stops early on a partially-solid OR brick. Verifies fully solid AND bricks early-out identically to L0.
 // Place every ordered pair of air, two opaque IDs and two transparent IDs in
@@ -1389,9 +1376,6 @@ fn a1_visibility_never_false_occludes() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// LAW A2: Collapse matches brute-force ground BFS (split bricks + disjoint faces)
-// ============================================================================
 fn assert_world_matches_ground_bfs(
     w: World,
     sx: u64,
@@ -1449,7 +1433,7 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
     let mats = test_materials()
     let mut out_carves: List[VoxelCarveCmd] = list.with_capacity(4096)
     let mut out_debris: List[DebrisSpawnCmd] = list.with_capacity(CHUNK_VOXELS)
-    // Test 1: A single 4x4x4 brick holding TWO UNCONNECTED WALLS.
+    // A single 4x4x4 brick holding TWO UNCONNECTED WALLS.
     let mut w1 = world_new()
     add_mixed_chunk(mut w1, ChunkCoord(x: 0, y: 0, z: 0))
     for y in 0i32 .. 12i32 {
@@ -1475,7 +1459,7 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
     }
     assert_world_matches_ground_bfs(w1, 16, 16, 16, 0, mats)
     list.clear(mut out_debris)
-    // Test 2: Two bricks whose faces touch the shared boundary plane at DISJOINT coordinates.
+    // Two bricks whose faces touch the shared boundary plane at DISJOINT coordinates.
     let mut w2 = world_new()
     add_mixed_chunk(mut w2, ChunkCoord(x: 0, y: 0, z: 0))
     for y in 0i32 .. 5i32 {
@@ -1502,7 +1486,7 @@ fn a2_collapse_matches_ground_bfs() -> Result[(), ()] {
     assert(!world_is_solid(w2, 4, 7, 3))
     assert_world_matches_ground_bfs(w2, 16, 16, 16, 0, mats)
     list.clear(mut out_debris)
-    // Test 3: Bridged structures severed under a tight work budget (forced multi-tick suspension).
+    // Bridged structures severed under a tight work budget (forced multi-tick suspension).
     let mut w3 = world_new()
     add_mixed_chunk(mut w3, ChunkCoord(x: 0, y: 0, z: 0))
     build_structure(mut w3, 2, 4, 8, 12, TEST_MAT_METAL)
@@ -1631,9 +1615,6 @@ fn a2_collapse_debris_preserves_voxel_material() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// LAW A3: Face-pair air connectivity matches brute-force flood + traversal BFS
-// ============================================================================
 /// A3: Catches Kogge-Stone Z-fill bugs and false leaks across dividing walls by
 /// comparing all 15 face-pair bits against brute-force per-pair 3D BFS, and verifies
 /// Tom Crawley's chunk visibility traversal BFS.
@@ -1704,9 +1685,6 @@ fn a3_air_connectivity_matches_brute_force() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// LAW V3: Zero-allocation hot paths under `bound bytes 0`
-// ============================================================================
 /// V3: Catches any heap allocation on hot paths (mesh, carve, DDA, collapse step,
 /// A3 air flood, A8 audio probes, and fused RLE decode) using Hirsel `bound bytes 0`.
 @test
@@ -1787,9 +1765,6 @@ fn v3_hot_paths_zero_alloc() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// Queue & Replication Laws
-// ============================================================================
 /// Verifies remesh queue urgent-before-normal ordering, per-chunk monotonic revision
 /// stale-result rejection, in-flight redirty re-enqueue, and selective boundary dirtying.
 @test
@@ -1903,9 +1878,6 @@ fn v6_wire_rle_flate_delta_roundtrip() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// LAW F1: Bulk box fill equals the per-voxel edit loop
-// ============================================================================
 // Uniform integer in [lo, hi) from the law PRNG.
 fn rand_in(mut rng: u64, lo: i32, hi: i32) -> i32 noalloc {
     let span: u64 = int.narrow(hi - lo)
@@ -2033,9 +2005,6 @@ fn f1_fill_box_matches_per_voxel_loop() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
-// LAW B1: Bulk box solid query equals a per-voxel scan
-// ============================================================================
 fn oracle_box_has_solid(w: World, min: VoxelCoord, max: VoxelCoord) -> bool {
     let mut y = min.y
     while y < max.y {

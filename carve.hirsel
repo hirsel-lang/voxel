@@ -10,7 +10,7 @@ pub const CMD_VOXEL_SET: u8 = 4
 
 pub const CMD_BRICK_MASK_CLEAR: u8 = 5
 
-/// Fixed 12-byte deterministic carve / edit command (PROSPECT §4).
+/// Fixed 12-byte deterministic carve / edit command.
 /// - op == CMD_SPHERE_CARVE (1): radius = param, center = (x, y, z).
 /// - op == CMD_BRICK_CLEAR  (2): chunk = (x, y, z), brick_idx = param | ((flags & 1) << 8).
 /// - op == CMD_BOX_CARVE    (3): min corner = (x, y, z), size = (param, flags & 0xFF, (flags >> 8) & 0xFF).

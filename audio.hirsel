@@ -11,7 +11,7 @@ pub type ReverbProbeResult: send + cross {
     mean_hit_dist_fp: u64,
     // Sky-escape fraction in basis points (0..=10000).
     sky_escape_bps: u32,
-    // Convenience f32 projections (exact cross-ISA IEEE 754 per SEM-2).
+    // Convenience f32 projections (exact cross-ISA IEEE 754).
     mean_hit_dist: f32,
     sky_escape_frac: f32,
 }

@@ -1,5 +1,5 @@
 // Binary greedy mesher with Simd[u64, 4] face culling and baked 4x2-bit AO,
-// writing Quad8 (8 B) and Quad4 (4 B) into Bytes in the exact layout of PROSPECT §3.
+// writing Quad8 (8 B) and Quad4 (4 B) into Bytes in the exact layout below.
 // The entire hot path runs under `bound bytes 0` using a preallocated MesherScratch.
 const PAD_STRIDE: u64 = 34
 
@@ -29,9 +29,9 @@ pub type MesherScratch: send {
 
 /// Packed quads and face buckets for one rendering pass.
 pub type MeshPass: send {
-    // Packed Quad8 (8 bytes each, 2 x u32 little-endian, PROSPECT §3).
+    // Packed Quad8 (8 bytes each, 2 x u32 little-endian).
     quad8_bytes: Bytes,
-    // Packed Quad4 (4 bytes each, 1 x u32 little-endian, PROSPECT §3).
+    // Packed Quad4 (4 bytes each, 1 x u32 little-endian).
     quad4_bytes: Bytes,
     // Starting quad index per face bucket (0..5).
     face_begin: Inline[u32, 6],
@@ -140,7 +140,7 @@ fn mesh_pass_new(max_quads: u64) -> MeshPass {
     )
 }
 
-/// Pack Quad8 word 0 and word 1 in exact PROSPECT §3 bit layout.
+/// Pack Quad8 word 0 and word 1 in the exact bit layout.
 pub fn pack_quad8_word0(
     x: u32,
     y: u32,
@@ -168,7 +168,7 @@ pub fn pack_quad8_word1(ao_key: u32, mat_id: u32, sky_vis: u32, tint_id: u32) ->
         | ((tint_id & 0xFu32) << 24u32)
 }
 
-/// Pack Quad4 word in exact PROSPECT §3 bit layout.
+/// Pack Quad4 word in the exact bit layout.
 pub fn pack_quad4(x: u32, y: u32, z: u32, w_m1: u32, h_m1: u32, mat_lo: u32) -> u32 noalloc {
     (x & 31u32)
         | ((y & 31u32) << 5u32)

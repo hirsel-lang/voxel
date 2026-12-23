@@ -100,7 +100,7 @@ pub fn remesh_mark_chunk(mut q: RemeshQueue, coord: ChunkCoord, priority: Remesh
 }
 
 /// Mark a voxel dirty and selectively dirty only touched boundary neighbors (face/edge/corner),
-/// skipping homogeneous air neighbors (PROSPECT §2).
+/// skipping homogeneous air neighbors.
 pub fn remesh_mark_voxel_dirty(
     mut q: RemeshQueue,
     w: World,

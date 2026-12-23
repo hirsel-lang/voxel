@@ -57,7 +57,7 @@ If the next pass would exhaust the 64-bit occurrence space, the step sets `occur
 
 Run `hirsel test . --all --locked` to verify:
 
-- **V1**: Bitwise determinism (one pinned SHA-256, checked on x86_64 Linux; CI has no aarch64 runner).
+- **V1**: Bitwise determinism (one pinned SHA-256, checked on x86-64 Linux and arm64 macOS).
 - **V2**: Mesh rasterization vs brute-force exposed faces + AO; hierarchical DDA vs brute-force L0 walk. The transparent culling law covers every ordered air/opaque/transparent pair inside a chunk and across all seam axes.
 - **A1**: Visibility and audio queries never false-occlude on partially solid OR bricks.
 - **A2**: Collapse matches brute-force ground BFS (including split bricks and disjoint touching faces) across multi-tick work-budget suspension. Random structures in eight chunks, repeatedly cut and extended, keep exactly the voxels that a voxel-by-voxel support model keeps. Each debris command retains the material of its cleared voxel.
