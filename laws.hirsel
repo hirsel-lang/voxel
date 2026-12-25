@@ -33,9 +33,7 @@ fn prng_next(mut state: u64) -> u64 noalloc {
 }
 
 fn digest_to_hex(digest: Inline[u8, 32]) -> String {
-    let mut text = string.new()
-    std.hex.encode_to(mut text, bytebuf.view_inline(digest, 0, 32))
-    take text
+    std.sha256.hex_of(digest)
 }
 
 fn add_mixed_chunk(mut w: World, coord: ChunkCoord) {
