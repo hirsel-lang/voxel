@@ -1974,6 +1974,79 @@ fn assert_worlds_equal(fast: World, oracle: World) {
     }
 }
 
+@test
+fn sphere_carve_matches_voxel_scan() -> Result[(), ()] {
+    let blasts: List[
+        (i32, i32, i32, i32),
+    ] = [
+        (16, 16, 16, -1),
+        (70, 0, 0, 31),
+        (31, 31, 31, 0),
+        (31, 31, 31, 0),
+        (0, 0, 0, 1),
+        (7, 11, -2, 3),
+        (13, 17, 34, 5),
+        (-1000000000, 16, 16, 1000000000),
+        (12, 14, 16, 15),
+        (17, 14, 16, 15),
+        (16, 16, 16, 31),
+        (16, 16, 16, 31),
+    ]
+    for sparse in [false, true] {
+        let mut fast = chunk_solid(TEST_MAT_STONE)
+        let mut slow = chunk_solid(TEST_MAT_STONE)
+        chunk_materialize(mut fast)
+        chunk_materialize(mut slow)
+        if sparse {
+            for y in 0u64 .. 32 {
+                for x in 0u64 .. 32 {
+                    for z in 0u64 .. 32 {
+                        if x % 5 == 0 || (x + 3 * y + 7 * z) % 11 > 1 {
+                            let _ = chunk_set_voxel_mixed(mut fast, x, y, z, MAT_AIR)
+                            let _ = chunk_set_voxel_mixed(mut slow, x, y, z, MAT_AIR)
+                        }
+                    }
+                }
+            }
+        }
+        fast.rev = FULL_U32
+        slow.rev = FULL_U32
+        for (cx, cy, cz, radius) in blasts {
+            let r: i64 = int.widen(radius)
+            let mut expected = 0u32
+            for y in 0i32 .. 32 {
+                for x in 0i32 .. 32 {
+                    for z in 0i32 .. 32 {
+                        let dx: i64 = int.widen(x - cx)
+                        let dy: i64 = int.widen(y - cy)
+                        let dz: i64 = int.widen(z - cz)
+                        if r >= 0 && dx * dx + dy * dy + dz * dz <= r * r {
+                            if chunk_set_voxel_mixed(
+                                mut slow,
+                                int.narrow(x),
+                                int.narrow(y),
+                                int.narrow(z),
+                                MAT_AIR,
+                            ) {
+                                expected += 1
+                            }
+                        }
+                    }
+                }
+            }
+            if expected != 0 {
+                slow.rev = int.wrapping_add(slow.rev, 1)
+            }
+            assert(carve_sphere_chunk(mut fast, cx, cy, cz, radius) == expected)
+            assert(fast.rev == slow.rev && fast.solid_sides == slow.solid_sides)
+            assert(fast.occ_l0 == slow.occ_l0 && fast.materials == slow.materials)
+            assert(fast.occ_l1 == slow.occ_l1 && fast.and_l1 == slow.and_l1)
+            assert(fast.occ_l2 == slow.occ_l2 && fast.and_l2 == slow.and_l2)
+        }
+    }
+    Ok(())
+}
+
 /// F1: Catches a bulk fill that misses or overruns a box edge, skips a chunk or brick the box
 /// crosses, leaves a stale L1/L2 OR/AND bit or solid side, creates a chunk for an air fill, or
 /// rewrites a homogeneous chunk that already holds the material. Oracle: the per-voxel

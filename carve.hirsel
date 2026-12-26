@@ -99,97 +99,111 @@ pub fn make_voxel_set_cmd(x: i16, y: i16, z: i16, mat: u8, seq: u16) -> VoxelCar
 /// Pure integer math (`dx^2 + dy^2 + dz^2 <= r^2`), zero allocations (runs under `bound bytes 0`).
 /// Returns the number of solid voxels removed.
 pub fn carve_sphere_chunk(mut c: Chunk, cx: i32, cy: i32, cz: i32, radius: i32) -> u32 noalloc {
-    if radius < 0 || c.homogeneous_mat == HOMO_AIR || c.homogeneous_mat != HOMO_MIXED {
+    if radius < 0 || c.homogeneous_mat != HOMO_MIXED {
         return 0
     }
-    let x0_i = if cx - radius < 0 {
-        0i32
-    } else {
-        cx - radius
+    let x0_i = order.max(0i32, cx - radius)
+    let x1_i = order.min(31i32, cx + radius)
+    if x0_i > x1_i {
+        return 0
     }
-    let x1_i = if cx + radius > 31 {
-        31i32
-    } else {
-        cx + radius
+    let y0_i = order.max(0i32, cy - radius)
+    let y1_i = order.min(31i32, cy + radius)
+    if y0_i > y1_i {
+        return 0
     }
-    let y0_i = if cy - radius < 0 {
-        0i32
-    } else {
-        cy - radius
+    let z0_i = order.max(0i32, cz - radius)
+    let z1_i = order.min(31i32, cz + radius)
+    if z0_i > z1_i {
+        return 0
     }
-    let y1_i = if cy + radius > 31 {
-        31i32
-    } else {
-        cy + radius
-    }
-    let z0_i = if cz - radius < 0 {
-        0i32
-    } else {
-        cz - radius
-    }
-    let z1_i = if cz + radius > 31 {
-        31i32
-    } else {
-        cz + radius
-    }
-    if x0_i > x1_i || y0_i > y1_i || z0_i > z1_i {
+    if radius == 0 {
+        let x: u64 = int.narrow(cx)
+        let y: u64 = int.narrow(cy)
+        let z: u64 = int.narrow(cz)
+        if chunk_set_voxel_mixed(mut c, x, y, z, MAT_AIR) {
+            c.rev = int.wrapping_add(c.rev, 1)
+            return 1
+        }
         return 0
     }
     let r64: i64 = int.widen(radius)
     let r2: i64 = r64 * r64
+    let nearest_dz: i64 = int.widen(order.clamp(cz, z0_i, z1_i) - cz)
+    let disk2 = r2 - nearest_dz * nearest_dz
     let mut removed: u32 = 0
     let mut dirty_bricks: Inline[u64, 8] = [0; 8]
     let mut touched_boundary = false
-    let mut y = y0_i
-    while y <= y1_i {
+    for y in y0_i .. y1_i + 1 {
         let dy: i64 = int.widen(y - cy)
         let dy2 = dy * dy
         let yu: u64 = int.narrow(y)
         let by = yu >> 2
-        let mut x = x0_i
-        while x <= x1_i {
+        let mut dz = 0i64
+        for x in x0_i .. x1_i + 1 {
             let dx: i64 = int.widen(x - cx)
             let dxy2 = dy2 + dx * dx
-            if dxy2 <= r2 {
-                let xu: u64 = int.narrow(x)
-                let col = col_index(xu, yu)
-                let old_col = c.occ_l0[col]
-                if old_col != 0 {
-                    let mut clear_mask: u32 = 0
-                    let mut z = z0_i
-                    while z <= z1_i {
-                        let dz: i64 = int.widen(z - cz)
-                        if dxy2 + dz * dz <= r2 {
-                            let zu: u64 = int.narrow(z)
-                            let bit: u32 = 1u32 << (int.truncate(zu) : u32)
-                            if (old_col & bit) != 0 {
-                                clear_mask = clear_mask | bit
-                                c.materials[mat_index(xu, yu, zu)] = MAT_AIR
-                                removed += 1
-                                let bz = zu >> 2
-                                dirty_bricks[
-                                    bz
-                                ] = dirty_bricks[bz] | (1u64 << ((by << 3) | (xu >> 2)))
-                                if xu == 0
-                                    || xu == 31
-                                    || yu == 0
-                                    || yu == 31
-                                    || zu == 0
-                                    || zu == 31 {
-                                    touched_boundary = true
-                                }
-                            }
-                        }
-                        z += 1
-                    }
-                    if clear_mask != 0 {
-                        c.occ_l0[col] = old_col & ~clear_mask
-                    }
+            if dxy2 > disk2 {
+                continue
+            }
+            let xu: u64 = int.narrow(x)
+            let col = col_index(xu, yu)
+            let old_col = c.occ_l0[col]
+            if old_col == 0 {
+                continue
+            }
+            let rem = r2 - dxy2
+            if rem < 2 {
+                dz = rem
+            } else if radius <= 64 {
+                while (dz + 1) * (dz + 1) <= rem {
+                    dz += 1
+                }
+                while dz * dz > rem {
+                    dz -= 1
+                }
+            } else {
+                dz = int.narrow(std.int.isqrt(int.narrow(rem)))
+            }
+            let dz_max: i32 = int.narrow(dz)
+            let lo: u32 = int.narrow(order.max(z0_i, cz - dz_max))
+            let hi: u32 = int.narrow(order.min(z1_i, cz + dz_max))
+            let span = (FULL_U32 << lo) & (FULL_U32 >> (31u32 - hi))
+            let mut hits = old_col & span
+            if hits == 0 {
+                continue
+            }
+            c.occ_l0[col] = old_col & ~hits
+            if xu == 0 || xu == 31 || yu == 0 || yu == 31 || (hits & 0x80000001u32) != 0 {
+                touched_boundary = true
+            }
+            let brick = 1u64 << ((by << 3) | (xu >> 2))
+            let base = col << 5
+            if hits == span && hi - lo >= 4 {
+                removed += hi - lo + 1
+                list.fill_slice(
+                    mut c.materials,
+                    base + int.widen(lo),
+                    int.widen(hi - lo + 1),
+                    MAT_AIR,
+                )
+                let mut bz: u64 = int.widen(lo >> 2)
+                let last: u64 = int.widen(hi >> 2)
+                while bz <= last {
+                    dirty_bricks[bz] = dirty_bricks[bz] | brick
+                    bz += 1
+                }
+            } else {
+                while hits != 0 {
+                    removed += 1
+                    let zu: u64 = int.widen(int.trailing_zeros(hits))
+                    c.materials[base | zu] = MAT_AIR
+                    let bz = zu >> 2
+                    dirty_bricks[bz] = dirty_bricks[bz] | brick
+                    hits = hits & (hits - 1)
                 }
             }
-            x += 1
         }
-        y += 1
     }
     if removed > 0 {
         for bz in 0u64 .. 8u64 {
