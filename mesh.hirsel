@@ -1,6 +1,3 @@
-// Binary greedy mesher with Simd[u64, 4] face culling and baked 4x2-bit AO,
-// writing Quad8 (8 B) and Quad4 (4 B) into Bytes in the exact layout below.
-// The entire hot path runs under `bound bytes 0` using a preallocated MesherScratch.
 const PAD_STRIDE: u64 = 34
 
 const PAD_COLS: u64 = 1156
@@ -9,39 +6,27 @@ const FACE_MASK_WORDS: u64 = 6144
 
 const P_MASK_32: u64 = 0x00000001FFFFFFFE
 
+const AO_LUT: u32 = 0x066B
+
 /// Reusable scratch arena for zero-allocation chunk meshing (`bound bytes 0`).
 pub type MesherScratch: send {
-    // 34 x 34 padded opaque occupancy bitplane (bits 1..32 = interior z=0..31, bit 0 = z=-1, bit 33 = z=32).
     pad_occ: List[u64],
-    // All occupied voxels, including transparent ones, when the table has transparency.
     pad_solid: List[u64],
-    // 6 x 32 x 32 face masks (bit 0..31 = interior coordinate along Z for dirs 0..5).
     face_masks: List[u32],
-    // Transposed slice masks for +Z/-Z faces (32 slices x 32 rows of x-bits).
     z_slice_masks: List[u32],
-    // Per-slice greedy merge keys: 32 x 32 = 1024 entries per active slice.
     slice_keys: List[u32],
-    // Per-slice active bitmasks (32 rows of 32 bits).
     slice_bits: List[u32],
-    // Per-slice AO keys for Quad8.
     slice_ao: List[u8],
 }
 
 /// Packed quads and face buckets for one rendering pass.
 pub type MeshPass: send {
-    // Packed Quad8 (8 bytes each, 2 x u32 little-endian).
     quad8_bytes: Bytes,
-    // Packed Quad4 (4 bytes each, 1 x u32 little-endian).
     quad4_bytes: Bytes,
-    // Starting quad index per face bucket (0..5).
     face_begin: Inline[u32, 6],
-    // Quad count per face bucket (0..5).
     face_count: Inline[u32, 6],
-    // Tight per-face AABB min (x, y, z) x 6 = 18 bytes.
     face_aabb_min: Inline[u8, 18],
-    // Tight per-face AABB max (x, y, z) x 6 = 18 bytes.
     face_aabb_max: Inline[u8, 18],
-    // Exact total quad count.
     quad_count: u32,
 }
 
@@ -60,6 +45,19 @@ pub type NeighborSlots: key + send + cross {
     slots: Inline[u64, 27],
 }
 
+type ActiveFaces {
+    py_y: u64,
+    ny_y: u64,
+    px_x: u64,
+    nx_x: u64,
+    px_y: u64,
+    nx_y: u64,
+    pz_y: u64,
+    nz_y: u64,
+    pz_z: u32,
+    nz_z: u32,
+}
+
 pub fn neighbor_index(dx: i32, dy: i32, dz: i32) -> u64 noalloc {
     let ix: u64 = int.narrow(dx + 1)
     let iy: u64 = int.narrow(dy + 1)
@@ -74,6 +72,7 @@ pub fn empty_neighbors() -> NeighborSlots noalloc {
 /// Gather the 27-slot neighborhood around `coord` from `World` (zero allocation).
 pub fn gather_neighbors(w: World, coord: ChunkCoord) -> NeighborSlots {
     let mut slots: Inline[u64, 27] = [NO_NEIGHBOR; 27]
+    let mut idx: u64 = 0
     let mut dy: i32 = -1
     while dy <= 1 {
         let mut dx: i32 = -1
@@ -82,8 +81,9 @@ pub fn gather_neighbors(w: World, coord: ChunkCoord) -> NeighborSlots {
             while dz <= 1 {
                 let nc = ChunkCoord(x: coord.x + dx, y: coord.y + dy, z: coord.z + dz)
                 if let Some(s) = world_chunk_slot(w, nc) {
-                    slots[neighbor_index(dx, dy, dz)] = s
+                    slots[idx] = s
                 }
+                idx += 1
                 dz += 1
             }
             dx += 1
@@ -187,10 +187,9 @@ pub fn corner_ao(s1: u32, s2: u32, c: u32) -> u32 noalloc {
     }
 }
 
-fn mesh_col_occ(c: Chunk, x: u64, y: u64, mats: MaterialTable, opaque_only: bool) -> u32 noalloc {
-    let occ = chunk_col_occ(c, x, y)
-    if !opaque_only || occ == 0 {
-        return occ
+fn col_opaque_mask(c: Chunk, x: u64, y: u64, occ: u32, mats: MaterialTable) -> u32 noalloc {
+    if occ == 0 {
+        return 0
     }
     if c.homogeneous_mat != HOMO_MIXED {
         return if material_is_transparent(mats, c.homogeneous_mat) {
@@ -199,16 +198,44 @@ fn mesh_col_occ(c: Chunk, x: u64, y: u64, mats: MaterialTable, opaque_only: bool
             occ
         }
     }
+    let col_mat_base = (y << 10) | (x << 5)
     let mut transparent: u32 = 0
     let mut remaining = occ
     while remaining != 0 {
         let z = int.trailing_zeros(remaining)
-        if material_is_transparent(mats, chunk_material(c, x, y, int.widen(z))) {
-            transparent = transparent | (1u32 << z)
-        }
-        remaining = remaining & (remaining - 1)
+        let m64: u64 = int.widen(c.materials[col_mat_base | int.widen(z)])
+        let is_tr: u32 = int.truncate(
+            (mats.transparent_materials[m64 >> 6u64] >> (m64 & 63u64)) & 1u64,
+        )
+        transparent = transparent | (is_tr << z)
+        remaining = remaining & (remaining - 1u32)
     }
     occ & ~transparent
+}
+
+fn mesh_col_occ(c: Chunk, x: u64, y: u64, mats: MaterialTable, opaque_only: bool) -> u32 noalloc {
+    let occ = chunk_col_occ(c, x, y)
+    if !opaque_only {
+        return occ
+    }
+    col_opaque_mask(c, x, y, occ, mats)
+}
+
+fn chunk_bit_occ(
+    c: Chunk,
+    x: u64,
+    y: u64,
+    z: u64,
+    mats: MaterialTable,
+    opaque_only: bool,
+) -> u64 noalloc {
+    if !chunk_is_solid(c, x, y, z) {
+        return 0
+    }
+    if opaque_only && material_is_transparent(mats, chunk_material(c, x, y, z)) {
+        return 0
+    }
+    1
 }
 
 fn slot_col_occ(
@@ -237,58 +264,145 @@ fn slot_bit_occ(
     if slot == NO_NEIGHBOR {
         return 0
     }
-    let c = w.chunks[slot]
-    if !chunk_is_solid(c, x, y, z)
-        || (opaque_only && material_is_transparent(mats, chunk_material(c, x, y, z))) {
-        return 0
-    }
-    1
+    chunk_bit_occ(w.chunks[slot], x, y, z, mats, opaque_only)
 }
 
-fn assemble_padded_isolated(
-    c: Chunk,
-    mats: MaterialTable,
-    opaque_only: bool,
-    mut pad_occ: List[u64],
-) noalloc {
-    list.fill_slice(mut pad_occ, 0, PAD_COLS, 0)
-    // Interior 32x32 columns shifted << 1 so bit 1..32 holds z = 0..31.
-    for y in 0u64 .. 32u64 {
-        let dst_row = (y + 1) * PAD_STRIDE + 1
-        for x in 0u64 .. 32u64 {
-            let col: u64 = int.widen(mesh_col_occ(c, x, y, mats, opaque_only))
-            pad_occ[dst_row + x] = col << 1
+fn zero_pad_border(mut pad: List[u64]) noalloc {
+    list.fill_slice(mut pad, 0, PAD_STRIDE, 0)
+    list.fill_slice(mut pad, 33 * PAD_STRIDE, PAD_STRIDE, 0)
+    for y in 1u64 .. 33u64 {
+        let row = y * PAD_STRIDE
+        pad[row] = 0
+        pad[row + 33] = 0
+    }
+}
+
+fn fill_interior_opaque_only(c: Chunk, mut pad_occ: List[u64]) noalloc {
+    if c.homogeneous_mat == HOMO_MIXED {
+        for y in 0u64 .. 32u64 {
+            let src_row = y << 5
+            let dst_row = (y + 1) * PAD_STRIDE + 1
+            for x in 0u64 .. 32u64 {
+                pad_occ[dst_row + x] = (int.widen(c.occ_l0[src_row + x]) : u64) << 1u64
+            }
+        }
+    } else {
+        let fill: u64 = if c.homogeneous_mat == HOMO_AIR {
+            0
+        } else {
+            P_MASK_32
+        }
+        for y in 0u64 .. 32u64 {
+            list.fill_slice(mut pad_occ, (y + 1) * PAD_STRIDE + 1, 32, fill)
         }
     }
 }
 
-fn assemble_padded_world(
+fn fill_interior_with_transparent(
     c: Chunk,
+    mats: MaterialTable,
+    mut pad_occ: List[u64],
+    mut pad_solid: List[u64],
+) -> bool noalloc {
+    if c.homogeneous_mat != HOMO_MIXED {
+        if c.homogeneous_mat == HOMO_AIR {
+            for y in 0u64 .. 32u64 {
+                list.fill_slice(mut pad_occ, (y + 1) * PAD_STRIDE + 1, 32, 0)
+            }
+            return false
+        }
+        let is_tr = material_is_transparent(mats, c.homogeneous_mat)
+        let occ_fill: u64 = if is_tr {
+            0
+        } else {
+            P_MASK_32
+        }
+        for y in 0u64 .. 32u64 {
+            let dst = (y + 1) * PAD_STRIDE + 1
+            list.fill_slice(mut pad_occ, dst, 32, occ_fill)
+            if is_tr {
+                list.fill_slice(mut pad_solid, dst, 32, P_MASK_32)
+            }
+        }
+        return is_tr
+    }
+    let mut any_trans: u32 = 0
+    for y in 0u64 .. 32u64 {
+        let src_row = y << 5
+        let dst_row = (y + 1) * PAD_STRIDE + 1
+        for x in 0u64 .. 32u64 {
+            let occ = c.occ_l0[src_row + x]
+            let op = col_opaque_mask(c, x, y, occ, mats)
+            any_trans = any_trans | (occ ^ op)
+            pad_occ[dst_row + x] = (int.widen(op) : u64) << 1u64
+            pad_solid[dst_row + x] = (int.widen(occ) : u64) << 1u64
+        }
+    }
+    any_trans != 0
+}
+
+fn fill_world_borders(
     w: World,
     nb: NeighborSlots,
     mats: MaterialTable,
     opaque_only: bool,
     mut pad_occ: List[u64],
 ) noalloc {
-    assemble_padded_isolated(c, mats, opaque_only, mut pad_occ)
     let s_nz = nb.slots[neighbor_index(0, 0, -1)]
     let s_pz = nb.slots[neighbor_index(0, 0, 1)]
     let s_nx = nb.slots[neighbor_index(-1, 0, 0)]
     let s_px = nb.slots[neighbor_index(1, 0, 0)]
     let s_ny = nb.slots[neighbor_index(0, -1, 0)]
     let s_py = nb.slots[neighbor_index(0, 1, 0)]
-    // Z-1 (bit 0) and Z+32 (bit 33) on interior columns.
-    if s_nz != NO_NEIGHBOR || s_pz != NO_NEIGHBOR {
-        for y in 0u64 .. 32u64 {
-            let dst_row = (y + 1) * PAD_STRIDE + 1
-            for x in 0u64 .. 32u64 {
-                let b_lo = slot_bit_occ(w, s_nz, x, y, 31, mats, opaque_only)
-                let b_hi = slot_bit_occ(w, s_pz, x, y, 0, mats, opaque_only) << 33
-                pad_occ[dst_row + x] = pad_occ[dst_row + x] | b_lo | b_hi
+    if s_nz != NO_NEIGHBOR {
+        let c_nz = w.chunks[s_nz]
+        if c_nz.homogeneous_mat != HOMO_AIR && c_nz.occ_l2 != 0 {
+            if c_nz.homogeneous_mat != HOMO_MIXED {
+                if !(opaque_only && material_is_transparent(mats, c_nz.homogeneous_mat)) {
+                    for y in 0u64 .. 32u64 {
+                        let dst_row = (y + 1) * PAD_STRIDE + 1
+                        for x in 0u64 .. 32u64 {
+                            pad_occ[dst_row + x] = pad_occ[dst_row + x] | 1u64
+                        }
+                    }
+                }
+            } else {
+                for y in 0u64 .. 32u64 {
+                    let dst_row = (y + 1) * PAD_STRIDE + 1
+                    for x in 0u64 .. 32u64 {
+                        pad_occ[
+                            dst_row + x
+                        ] = pad_occ[dst_row + x] | chunk_bit_occ(c_nz, x, y, 31, mats, opaque_only)
+                    }
+                }
             }
         }
     }
-    // X = -1 (px = 0) and X = 32 (px = 33) strips for y = 0..31.
+    if s_pz != NO_NEIGHBOR {
+        let c_pz = w.chunks[s_pz]
+        if c_pz.homogeneous_mat != HOMO_AIR && c_pz.occ_l2 != 0 {
+            if c_pz.homogeneous_mat != HOMO_MIXED {
+                if !(opaque_only && material_is_transparent(mats, c_pz.homogeneous_mat)) {
+                    for y in 0u64 .. 32u64 {
+                        let dst_row = (y + 1) * PAD_STRIDE + 1
+                        for x in 0u64 .. 32u64 {
+                            pad_occ[dst_row + x] = pad_occ[dst_row + x] | (1u64 << 33u64)
+                        }
+                    }
+                }
+            } else {
+                for y in 0u64 .. 32u64 {
+                    let dst_row = (y + 1) * PAD_STRIDE + 1
+                    for x in 0u64 .. 32u64 {
+                        pad_occ[
+                            dst_row + x
+                        ] = pad_occ[dst_row + x]
+                            | (chunk_bit_occ(c_pz, x, y, 0, mats, opaque_only) << 33u64)
+                    }
+                }
+            }
+        }
+    }
     let s_nx_nz = nb.slots[neighbor_index(-1, 0, -1)]
     let s_nx_pz = nb.slots[neighbor_index(-1, 0, 1)]
     let s_px_nz = nb.slots[neighbor_index(1, 0, -1)]
@@ -308,7 +422,6 @@ fn assemble_padded_world(
             | (slot_bit_occ(w, s_px_pz, 0, y, 0, mats, opaque_only) << 33)
         pad_occ[dst_row + 33] = w_px
     }
-    // Y = -1 (py = 0) and Y = 32 (py = 33) strips for x = 0..31.
     let s_ny_nz = nb.slots[neighbor_index(0, -1, -1)]
     let s_ny_pz = nb.slots[neighbor_index(0, -1, 1)]
     let s_py_nz = nb.slots[neighbor_index(0, 1, -1)]
@@ -327,7 +440,6 @@ fn assemble_padded_world(
             | (slot_bit_occ(w, s_py_pz, x, 0, 0, mats, opaque_only) << 33)
         pad_occ[33 * PAD_STRIDE + x + 1] = w_py
     }
-    // 4 edge/corner columns: (0,0), (33,0), (0,33), (33,33).
     let corners: Inline[
         (i32, i32, u64, u64, u64, u64),
         4,
@@ -359,23 +471,45 @@ fn store_u32x4_from_u64x4(mut dst: List[u32], at: u64, v: Simd[u64, 4]) noalloc 
     list.set_lanes(mut dst, at, words)
 }
 
-// The opaque pass uses opaque blockers. The transparent pass uses all occupied
-// blockers and selects its source cells by subtracting the opaque bitplane.
+fn reduce_or_u32(v: Simd[u64, 4], mut scratch_words: List[u32]) -> u32 noalloc {
+    store_u32x4_from_u64x4(mut scratch_words, 0, v)
+    let r = scratch_words[0] | scratch_words[1] | scratch_words[2] | scratch_words[3]
+    scratch_words[0] = 0
+    scratch_words[1] = 0
+    scratch_words[2] = 0
+    scratch_words[3] = 0
+    r
+}
+
 fn cull_faces_simd(
     blockers: List[u64],
     opaque_cells: List[u64],
     transparent: bool,
     mut face_masks: List[u32],
-) -> Inline[u64, 4] noalloc {
-    let mut active: Inline[u64, 4] = [0; 4]
+    mut slice_bits: List[u32],
+) -> ActiveFaces noalloc {
+    let mut act_py_y: u64 = 0
+    let mut act_ny_y: u64 = 0
+    let mut act_px_x: u64 = 0
+    let mut act_nx_x: u64 = 0
+    let mut act_px_y: u64 = 0
+    let mut act_nx_y: u64 = 0
+    let mut act_pz_y: u64 = 0
+    let mut act_nz_y: u64 = 0
     let zero: Simd[u64, 4] = simd.splat(0u64)
     let pmask: Simd[u64, 4] = simd.splat(P_MASK_32)
+    let mut all_pz = zero
+    let mut all_nz = zero
     let mut y: u64 = 1
     while y <= 32 {
         let row = y * PAD_STRIDE
         let f_row = (y - 1) << 5
         let mut row_py = zero
         let mut row_ny = zero
+        let mut row_px = zero
+        let mut row_nx = zero
+        let mut row_pz = zero
+        let mut row_nz = zero
         let mut x: u64 = 1
         while x <= 32 {
             let cur: Simd[u64, 4] = list.lanes(blockers, row + x)
@@ -392,8 +526,12 @@ fn cull_faces_simd(
             let nz: Simd[u64, 4] = (solid & ~(cur << 1u64)) >> 1u64
             row_py = row_py | py
             row_ny = row_ny | ny
-            active[2] = active[2] | (simd.bitmask(~simd.eq(px, zero)) << (x - 1))
-            active[3] = active[3] | (simd.bitmask(~simd.eq(nx, zero)) << (x - 1))
+            row_px = row_px | px
+            row_nx = row_nx | nx
+            row_pz = row_pz | pz
+            row_nz = row_nz | nz
+            act_px_x = act_px_x | (simd.bitmask(~simd.eq(px, zero)) << (x - 1))
+            act_nx_x = act_nx_x | (simd.bitmask(~simd.eq(nx, zero)) << (x - 1))
             let off = f_row | (x - 1)
             store_u32x4_from_u64x4(mut face_masks, off, py)
             store_u32x4_from_u64x4(mut face_masks, 1024 + off, ny)
@@ -403,463 +541,733 @@ fn cull_faces_simd(
             store_u32x4_from_u64x4(mut face_masks, 5120 + off, nz)
             x += 4
         }
+        let y_bit = 1u64 << (y - 1)
         if simd.any(row_py) {
-            active[0] = active[0] | (1u64 << (y - 1))
+            act_py_y = act_py_y | y_bit
         }
         if simd.any(row_ny) {
-            active[1] = active[1] | (1u64 << (y - 1))
+            act_ny_y = act_ny_y | y_bit
+        }
+        if simd.any(row_px) {
+            act_px_y = act_px_y | y_bit
+        }
+        if simd.any(row_nx) {
+            act_nx_y = act_nx_y | y_bit
+        }
+        if simd.any(row_pz) {
+            act_pz_y = act_pz_y | y_bit
+            all_pz = all_pz | row_pz
+        }
+        if simd.any(row_nz) {
+            act_nz_y = act_nz_y | y_bit
+            all_nz = all_nz | row_nz
         }
         y += 1
     }
-    active
-}
-
-fn pad_bit(pad_occ: List[u64], px: u64, py: u64, pz: u64) -> u32 noalloc {
-    let shift: u64 = pz
-    int.truncate((pad_occ[py * PAD_STRIDE + px] >> shift) & 1u64)
-}
-
-fn z_ao_window(pad_occ: List[u64], i: u64, az: u64) -> u32 noalloc {
-    let left = (pad_occ[i - 1] >> az) & 1
-    let center = (pad_occ[i] >> az) & 1
-    let right = (pad_occ[i + 1] >> az) & 1
-    int.truncate(left | (center << 1) | (right << 2))
-}
-
-// Compute 4x2-bit baked AO for a face at local (x, y, z) facing `dir`, in Quad8 corner order.
-// World tangent axes (U, V) per face:
-//   0:+Y, 1:-Y -> U = +X, V = +Z
-//   2:+X, 3:-X -> U = +Z, V = +Y
-//   4:+Z, 5:-Z -> U = +X, V = +Y
-fn compute_face_ao(pad_occ: List[u64], x: u64, y: u64, z: u64, dir: u8) -> u8 noalloc {
-    let mut ax = x + 1
-    let mut ay = y + 1
-    let mut az = z + 1
-    if dir == FACE_PY {
-        ay += 1
-    } else if dir == FACE_NY {
-        ay -= 1
-    } else if dir == FACE_PX {
-        ax += 1
-    } else if dir == FACE_NX {
-        ax -= 1
-    } else if dir == FACE_PZ {
-        az += 1
-    } else {
-        az -= 1
-    }
-    let mut u_m: u32 = 0
-    let mut u_p: u32 = 0
-    let mut v_m: u32 = 0
-    let mut v_p: u32 = 0
-    let mut c00: u32 = 0
-    let mut c10: u32 = 0
-    let mut c11: u32 = 0
-    let mut c01: u32 = 0
-    if dir == FACE_PY || dir == FACE_NY {
-        // U = X, V = Z
-        u_m = pad_bit(pad_occ, ax - 1, ay, az)
-        u_p = pad_bit(pad_occ, ax + 1, ay, az)
-        v_m = pad_bit(pad_occ, ax, ay, az - 1)
-        v_p = pad_bit(pad_occ, ax, ay, az + 1)
-        c00 = pad_bit(pad_occ, ax - 1, ay, az - 1)
-        c10 = pad_bit(pad_occ, ax + 1, ay, az - 1)
-        c11 = pad_bit(pad_occ, ax + 1, ay, az + 1)
-        c01 = pad_bit(pad_occ, ax - 1, ay, az + 1)
-    } else if dir == FACE_PX || dir == FACE_NX {
-        // U = Z, V = Y
-        u_m = pad_bit(pad_occ, ax, ay, az - 1)
-        u_p = pad_bit(pad_occ, ax, ay, az + 1)
-        v_m = pad_bit(pad_occ, ax, ay - 1, az)
-        v_p = pad_bit(pad_occ, ax, ay + 1, az)
-        c00 = pad_bit(pad_occ, ax, ay - 1, az - 1)
-        c10 = pad_bit(pad_occ, ax, ay - 1, az + 1)
-        c11 = pad_bit(pad_occ, ax, ay + 1, az + 1)
-        c01 = pad_bit(pad_occ, ax, ay + 1, az - 1)
-    } else {
-        // U = X, V = Y
-        let i = ay * PAD_STRIDE + ax
-        let below = z_ao_window(pad_occ, i - PAD_STRIDE, az)
-        let middle = z_ao_window(pad_occ, i, az)
-        let above = z_ao_window(pad_occ, i + PAD_STRIDE, az)
-        if (below | middle | above) == 0 {
-            return 0xFFu8
-        }
-        u_m = middle & 1
-        u_p = middle >> 2
-        v_m = (below >> 1) & 1
-        v_p = (above >> 1) & 1
-        c00 = below & 1
-        c10 = below >> 2
-        c11 = above >> 2
-        c01 = above & 1
-    }
-    // AO at the world-frame tangent corners (-U, -V), (+U, -V), (+U, +V), (-U, +V).
-    let a00 = corner_ao(u_m, v_m, c00)
-    let a10 = corner_ao(u_p, v_m, c10)
-    let a11 = corner_ao(u_p, v_p, c11)
-    let a01 = corner_ao(u_m, v_p, c01)
-    // Quad8 corner c sits at local (u, v) = (w if c in {1, 2}, h if c in {2, 3}), and the Quad8
-    // corner table mirrors v on -Y and u on -X and -Z, so those faces store mirrored corners.
-    if dir == FACE_NY {
-        int.truncate(a01 | (a11 << 2u32) | (a10 << 4u32) | (a00 << 6u32))
-    } else if dir == FACE_NX || dir == FACE_NZ {
-        int.truncate(a10 | (a00 << 2u32) | (a01 << 4u32) | (a11 << 6u32))
-    } else {
-        int.truncate(a00 | (a10 << 2u32) | (a11 << 4u32) | (a01 << 6u32))
-    }
-}
-
-fn update_face_aabb(
-    mut out: MeshPass,
-    dir: u8,
-    x0: u8,
-    y0: u8,
-    z0: u8,
-    x1: u8,
-    y1: u8,
-    z1: u8,
-) noalloc {
-    let dir_u: u64 = int.widen(dir)
-    let base: u64 = dir_u * 3
-    if x0 < out.face_aabb_min[base] {
-        out.face_aabb_min[base] = x0
-    }
-    if y0 < out.face_aabb_min[base + 1] {
-        out.face_aabb_min[base + 1] = y0
-    }
-    if z0 < out.face_aabb_min[base + 2] {
-        out.face_aabb_min[base + 2] = z0
-    }
-    if x1 > out.face_aabb_max[base] {
-        out.face_aabb_max[base] = x1
-    }
-    if y1 > out.face_aabb_max[base + 1] {
-        out.face_aabb_max[base + 1] = y1
-    }
-    if z1 > out.face_aabb_max[base + 2] {
-        out.face_aabb_max[base + 2] = z1
-    }
-}
-
-fn emit_quad(
-    mut out: MeshPass,
-    dir: u8,
-    s: u64,
-    u0: u64,
-    v0: u64,
-    w: u64,
-    h: u64,
-    mat_id: u32,
-    dmg_tier: u32,
-    ao_key: u8,
-    mats: MaterialTable,
-    emit_quad4: bool,
-) noalloc {
-    let mut qx: u64 = 0
-    let mut qy: u64 = 0
-    let mut qz: u64 = 0
-    let mut ex: u64 = 0
-    let mut ey: u64 = 0
-    let mut ez: u64 = 0
-    if dir == FACE_PY || dir == FACE_NY {
-        // s = y, u = x, v = z
-        qx = u0
-        qy = s
-        qz = v0
-        ex = u0 + w
-        ey = s + 1
-        ez = v0 + h
-    } else if dir == FACE_PX || dir == FACE_NX {
-        // s = x, v = y, u = z
-        qx = s
-        qy = v0
-        qz = u0
-        ex = s + 1
-        ey = v0 + h
-        ez = u0 + w
-    } else {
-        // s = z, v = y, u = x
-        qx = u0
-        qy = v0
-        qz = s
-        ex = u0 + w
-        ey = v0 + h
-        ez = s + 1
-    }
-    let mat_idx: u64 = int.widen(mat_id & 0xFFu32)
-    let em: u32 = if mats.emissive[mat_idx] {
-        1u32
-    } else {
-        0u32
-    }
-    let tint: u32 = int.widen(mats.tint_id[mat_idx])
-    let w0 = pack_quad8_word0(
-        int.truncate(qx),
-        int.truncate(qy),
-        int.truncate(qz),
-        int.truncate(w - 1),
-        int.truncate(h - 1),
-        int.widen(dir),
-        dmg_tier,
-        em,
+    ActiveFaces(
+        py_y: act_py_y,
+        ny_y: act_ny_y,
+        px_x: act_px_x,
+        nx_x: act_nx_x,
+        px_y: act_px_y,
+        nx_y: act_nx_y,
+        pz_y: act_pz_y,
+        nz_y: act_nz_y,
+        pz_z: reduce_or_u32(all_pz, mut slice_bits),
+        nz_z: reduce_or_u32(all_nz, mut slice_bits),
     )
-    let w1 = pack_quad8_word1(int.widen(ao_key), mat_id, 15u32, tint)
-    if list.capacity(out.quad8_bytes) - list.len(out.quad8_bytes) < 8
-        || (emit_quad4 && list.capacity(out.quad4_bytes) - list.len(out.quad4_bytes) < 4) {
-        fail("mesh pass output capacity exceeded")
-    }
-    let quad: u64 = int.widen(w0) | ((int.widen(w1) : u64) << 32)
-    assert(list.put_word_le_within(mut out.quad8_bytes, quad))
-    if emit_quad4 {
-        let q4 = pack_quad4(
-            int.truncate(qx),
-            int.truncate(qy),
-            int.truncate(qz),
-            int.truncate(w - 1),
-            int.truncate(h - 1),
-            mat_id & 0x7Fu32,
-        )
-        assert(list.put_word_le_within(mut out.quad4_bytes, q4))
-    }
-    update_face_aabb(
-        mut out,
-        dir,
-        int.truncate(qx),
-        int.truncate(qy),
-        int.truncate(qz),
-        int.truncate(ex),
-        int.truncate(ey),
-        int.truncate(ez),
-    )
-    out.quad_count += 1
 }
 
-// Greedy merge one 32x32 slice already populated in scratch.slice_bits/slice_keys/slice_ao.
+fn ao_from_y_cols(cl: u32, cc: u32, cr: u32, mirror_v: bool) -> u32 noalloc {
+    let um3 = (cl & 2u32) << 2u32
+    let up3 = (cr & 2u32) << 2u32
+    let vm2 = (cc & 1u32) << 2u32
+    let vp2 = cc & 4u32
+    let c00_1 = (cl & 1u32) << 1u32
+    let c01_1 = (cl & 4u32) >> 1u32
+    let c10_1 = (cr & 1u32) << 1u32
+    let c11_1 = (cr & 4u32) >> 1u32
+    let a00 = (AO_LUT >> (um3 | vm2 | c00_1)) & 3u32
+    let a10 = (AO_LUT >> (up3 | vm2 | c10_1)) & 3u32
+    let a11 = (AO_LUT >> (up3 | vp2 | c11_1)) & 3u32
+    let a01 = (AO_LUT >> (um3 | vp2 | c01_1)) & 3u32
+    if mirror_v {
+        a01 | (a11 << 2u32) | (a10 << 4u32) | (a00 << 6u32)
+    } else {
+        a00 | (a10 << 2u32) | (a11 << 4u32) | (a01 << 6u32)
+    }
+}
+
+fn ao_from_3x3(b: u32, m: u32, a: u32, mirror_u: bool) -> u32 noalloc {
+    let vm3 = (b & 2u32) << 2u32
+    let vp3 = (a & 2u32) << 2u32
+    let um2 = (m & 1u32) << 2u32
+    let up2 = m & 4u32
+    let c00_1 = (b & 1u32) << 1u32
+    let c10_1 = (b & 4u32) >> 1u32
+    let c01_1 = (a & 1u32) << 1u32
+    let c11_1 = (a & 4u32) >> 1u32
+    let a00 = (AO_LUT >> (vm3 | um2 | c00_1)) & 3u32
+    let a10 = (AO_LUT >> (vm3 | up2 | c10_1)) & 3u32
+    let a11 = (AO_LUT >> (vp3 | up2 | c11_1)) & 3u32
+    let a01 = (AO_LUT >> (vp3 | um2 | c01_1)) & 3u32
+    if mirror_u {
+        a10 | (a00 << 2u32) | (a01 << 4u32) | (a11 << 6u32)
+    } else {
+        a00 | (a10 << 2u32) | (a11 << 4u32) | (a01 << 6u32)
+    }
+}
+
+fn extract_z_plane_row(
+    pad_occ: List[u64],
+    py: u64,
+    az: u64,
+    bit_v: Simd[u64, 4],
+    zero: Simd[u64, 4],
+) -> u64 noalloc {
+    let base = py * PAD_STRIDE
+    let mut bits: u64 = (pad_occ[base] >> az) & 1u64
+    let mut px: u64 = 1
+    while px <= 32 {
+        let v: Simd[u64, 4] = list.lanes(pad_occ, base + px)
+        bits = bits | (simd.bitmask(~simd.eq(v & bit_v, zero)) << px)
+        px += 4
+    }
+    bits | (((pad_occ[base + 33] >> az) & 1u64) << 33u64)
+}
+
+fn set_face_aabb_from_masks(
+    mut out: MeshPass,
+    dir_u: u64,
+    x_mask: u32,
+    y_mask: u32,
+    z_mask: u32,
+) noalloc {
+    let base = dir_u * 3
+    out.face_aabb_min[base] = int.truncate(int.trailing_zeros(x_mask))
+    out.face_aabb_min[base + 1] = int.truncate(int.trailing_zeros(y_mask))
+    out.face_aabb_min[base + 2] = int.truncate(int.trailing_zeros(z_mask))
+    out.face_aabb_max[base] = int.truncate(32u32 - int.leading_zeros(x_mask))
+    out.face_aabb_max[base + 1] = int.truncate(32u32 - int.leading_zeros(y_mask))
+    out.face_aabb_max[base + 2] = int.truncate(32u32 - int.leading_zeros(z_mask))
+}
+
 fn greedy_merge_slice(
     dir: u8,
     s: u64,
+    active_v: u32,
     mut scratch: MesherScratch,
     mats: MaterialTable,
     emit_quad4: bool,
     mut out: MeshPass,
 ) noalloc {
-    for v in 0u64 .. 32u64 {
+    let dir_bits: u32 = (int.widen(dir) : u32) << 25u32
+    let s32: u32 = int.truncate(s)
+    let is_y = dir == FACE_PY || dir == FACE_NY
+    let is_x = dir == FACE_PX || dir == FACE_NX
+    let s_bits: u32 = if is_y {
+        s32 << 5u32
+    } else if is_x {
+        s32
+    } else {
+        s32 << 10u32
+    }
+    let u_shift: u32 = if is_x {
+        10u32
+    } else {
+        0u32
+    }
+    let v_shift: u32 = if is_y {
+        10u32
+    } else {
+        5u32
+    }
+    let mut quads = out.quad_count
+    let mut v_rem = active_v
+    while v_rem != 0 {
+        let v32 = int.trailing_zeros(v_rem)
+        v_rem = v_rem & (v_rem - 1u32)
+        let v: u64 = int.widen(v32)
         let mut row_mask = scratch.slice_bits[v]
+        if row_mask == 0 {
+            continue
+        }
+        let row_off = v << 5
+        let sv_bits = s_bits | (v32 << v_shift)
         while row_mask != 0 {
-            let u0: u64 = int.widen(int.trailing_zeros(row_mask))
-            let row_off = v << 5
-            let key = scratch.slice_keys[row_off | u0]
-            let ao = scratch.slice_ao[row_off | u0]
-            let shifted = row_mask >> (int.truncate(u0) : u32)
-            let run_max: u64 = int.widen(int.trailing_zeros(~shifted))
-            let mut w: u64 = 1
-            while w < run_max && scratch.slice_keys[row_off | (u0 + w)] == key {
-                w += 1
+            let u0_32 = int.trailing_zeros(row_mask)
+            let u0: u64 = int.widen(u0_32)
+            let start = row_off | u0
+            let key = scratch.slice_keys[start]
+            let shifted = row_mask >> u0_32
+            let run_max: u64 = int.widen(int.trailing_ones(shifted))
+            let mut kidx = start + 1
+            let kend = start + run_max
+            while kidx < kend && scratch.slice_keys[kidx] == key {
+                kidx += 1
             }
-            let rect_mask: u32 = if w == 32 {
-                FULL_U32
-            } else {
-                ((1u32 << (int.truncate(w) : u32)) - 1u32) << (int.truncate(u0) : u32)
-            }
+            let w = kidx - start
+            let w32: u32 = int.truncate(w)
+            let rect_mask: u32 = (FULL_U32 >> (32u32 - w32)) << u0_32
             let mut h: u64 = 1
-            while v + h < 32 {
-                let nv = v + h
-                if (scratch.slice_bits[nv] & rect_mask) != rect_mask {
-                    break
-                }
-                let n_off = nv << 5
-                let mut same = true
-                for du in 0u64 .. w {
-                    if scratch.slice_keys[n_off | (u0 + du)] != key {
-                        same = false
+            if w == 1 {
+                let mut nv = v + 1
+                while nv < 32 {
+                    if (scratch.slice_bits[nv] & rect_mask) == 0 {
                         break
                     }
+                    if scratch.slice_keys[(nv << 5) | u0] != key {
+                        break
+                    }
+                    nv += 1
                 }
-                if !same {
-                    break
+                h = nv - v
+            } else if w >= 4 {
+                let key_v: Simd[u32, 4] = simd.splat(key)
+                let mut nv = v + 1
+                while nv < 32 {
+                    if (scratch.slice_bits[nv] & rect_mask) != rect_mask {
+                        break
+                    }
+                    let n_base = (nv << 5) | u0
+                    let mut same = true
+                    let mut du: u64 = 0
+                    while du + 4 <= w {
+                        let kv: Simd[u32, 4] = list.lanes(scratch.slice_keys, n_base + du)
+                        if simd.bitmask(simd.eq(kv, key_v)) != 15u64 {
+                            same = false
+                            break
+                        }
+                        du += 4
+                    }
+                    if same {
+                        while du < w {
+                            if scratch.slice_keys[n_base + du] != key {
+                                same = false
+                                break
+                            }
+                            du += 1
+                        }
+                    }
+                    if !same {
+                        break
+                    }
+                    nv += 1
                 }
-                h += 1
+                h = nv - v
+            } else {
+                let mut nv = v + 1
+                while nv < 32 {
+                    if (scratch.slice_bits[nv] & rect_mask) != rect_mask {
+                        break
+                    }
+                    let n_base = (nv << 5) | u0
+                    let mut same = true
+                    for du in 0u64 .. w {
+                        if scratch.slice_keys[n_base + du] != key {
+                            same = false
+                            break
+                        }
+                    }
+                    if !same {
+                        break
+                    }
+                    nv += 1
+                }
+                h = nv - v
             }
-            for dv in 0u64 .. h {
+            for dv in 1u64 .. h {
                 scratch.slice_bits[v + dv] = scratch.slice_bits[v + dv] & ~rect_mask
             }
-            row_mask = scratch.slice_bits[v]
+            row_mask = row_mask & ~rect_mask
             let mat_id = key & 0xFFu32
             let dmg_tier = (key >> 8u32) & 3u32
-            emit_quad(mut out, dir, s, u0, v, w, h, mat_id, dmg_tier, ao, mats, emit_quad4)
+            let ao_u = (key >> 10u32) & 0xFFu32
+            let mat_idx: u64 = int.widen(mat_id)
+            let em: u32 = if mats.emissive[mat_idx] {
+                1u32 << 30u32
+            } else {
+                0u32
+            }
+            let tint: u32 = int.widen(mats.tint_id[mat_idx])
+            let pos_wh = sv_bits
+                | (u0_32 << u_shift)
+                | ((w32 - 1u32) << 15u32)
+                | ((int.truncate(h - 1) : u32) << 20u32)
+            let w0 = pos_wh | dir_bits | (dmg_tier << 28u32) | em
+            let w1 = ao_u | (mat_id << 8u32) | (15u32 << 20u32) | (tint << 24u32)
+            let quad: u64 = int.widen(w0) | ((int.widen(w1) : u64) << 32u64)
+            if !list.put_word_le_within(mut out.quad8_bytes, quad) {
+                fail("mesh pass output capacity exceeded")
+            }
+            if emit_quad4 {
+                let q4 = pos_wh | ((mat_id & 0x7Fu32) << 25u32)
+                if !list.put_word_le_within(mut out.quad4_bytes, q4) {
+                    fail("mesh pass output capacity exceeded")
+                }
+            }
+            quads += 1
         }
+        scratch.slice_bits[v] = 0
     }
+    out.quad_count = quads
 }
 
-// Bake AO and merge the culled faces with the same quad layout in both passes.
+fn voxel_damage_at(c: Chunk, idx: u64) -> u32 noalloc {
+    let byte = c.damage_2b[idx >> 2]
+    let shift: u8 = int.truncate((idx & 3) << 1)
+    int.widen((byte >> shift) & 3u8)
+}
+
 fn mesh_culled_faces(
-    active: Inline[u64, 4],
+    active: ActiveFaces,
     c: Chunk,
     mats: MaterialTable,
     emit_quad4: bool,
     mut scratch: MesherScratch,
     mut out: MeshPass,
 ) {
+    let is_mixed = c.homogeneous_mat == HOMO_MIXED
+    let homo_mat_u: u32 = int.widen(c.homogeneous_mat)
     let has_damage = list.len(c.damage_2b) > 0
-    // Faces 0 (+Y) and 1 (-Y): s = y, u = x, v = z. The face masks hold z bits per (y, x)
-    // column, so each y slice is transposed into rows of x bits per z (slice_bits starts zero
-    // and greedy_merge_slice consumes every bit it is given).
+    let y_slices: Inline[u64, 2] = [active.py_y, active.ny_y]
     for dir_u in 0u64 .. 2u64 {
         let dir: u8 = int.truncate(dir_u)
         out.face_begin[dir_u] = out.quad_count
-        let f_base = dir_u * 1024
-        let mut slices = active[dir_u]
-        while slices != 0 {
-            let y: u64 = int.widen(int.trailing_zeros(slices))
-            slices = slices & (slices - 1)
-            let y_row = y << 5
-            let py_air = if dir == FACE_PY {
-                y + 2
-            } else {
-                y
-            }
-            let air_row = py_air * PAD_STRIDE
-            for x in 0u64 .. 32u64 {
-                let mut m = scratch.face_masks[f_base + (y_row | x)]
-                if m == 0 {
-                    continue
+        let s_mask = y_slices[dir_u]
+        if s_mask != 0 {
+            let f_base = dir_u * 1024
+            let mirror_v = dir == FACE_NY
+            let mut u_or: u32 = 0
+            let mut v_or: u32 = 0
+            let mut slices = s_mask
+            while slices != 0 {
+                let y: u64 = int.widen(int.trailing_zeros(slices))
+                slices = slices & (slices - 1)
+                let y_row = y << 5
+                let y_mat = y << 10
+                let py_air = if dir == FACE_PY {
+                    y + 2
+                } else {
+                    y
                 }
-                let x_bit: u32 = 1u32 << (int.truncate(x) : u32)
-                let px = x + 1
-                // Fast-path: check if all 8 tangent neighbor columns in the air plane are zero!
-                let col_c = scratch.pad_occ[air_row + px]
-                let col_l = scratch.pad_occ[air_row + px - 1]
-                let col_r = scratch.pad_occ[air_row + px + 1]
-                let occ_union = col_c | col_l | col_r
-                while m != 0 {
-                    let z: u64 = int.widen(int.trailing_zeros(m))
-                    scratch.slice_bits[z] = scratch.slice_bits[z] | x_bit
-                    let z_off = z << 5
-                    let ao: u8 = if ((occ_union >> z) & 7) == 0 {
-                        0xFFu8
-                    } else {
-                        compute_face_ao(scratch.pad_occ, x, y, z, dir)
+                let air_row = py_air * PAD_STRIDE
+                let mut slice_v_mask: u32 = 0
+                for x in 0u64 .. 32u64 {
+                    let mut m = scratch.face_masks[f_base + (y_row | x)]
+                    if m == 0 {
+                        continue
                     }
-                    let mat_u: u32 = int.widen(chunk_material(c, x, y, z))
-                    let dmg_u: u32 = if has_damage {
-                        int.widen(chunk_damage(c, x, y, z))
+                    let x_bit: u32 = 1u32 << (int.truncate(x) : u32)
+                    u_or = u_or | x_bit
+                    slice_v_mask = slice_v_mask | m
+                    let px = x + 1
+                    let col_c = scratch.pad_occ[air_row + px]
+                    let col_l = scratch.pad_occ[air_row + px - 1]
+                    let col_r = scratch.pad_occ[air_row + px + 1]
+                    let occ_union = col_c | col_l | col_r
+                    let col_mat_base = y_mat | (x << 5)
+                    let ao_hi: u32 = 0xFFu32 << 10u32
+                    if occ_union == 0 {
+                        if is_mixed && !has_damage {
+                            while m != 0 {
+                                let z: u64 = int.widen(int.trailing_zeros(m))
+                                scratch.slice_bits[z] = scratch.slice_bits[z] | x_bit
+                                let mat_u: u32 = int.widen(c.materials[col_mat_base | z])
+                                scratch.slice_keys[(z << 5) | x] = mat_u | ao_hi
+                                m = m & (m - 1u32)
+                            }
+                        } else {
+                            while m != 0 {
+                                let z: u64 = int.widen(int.trailing_zeros(m))
+                                scratch.slice_bits[z] = scratch.slice_bits[z] | x_bit
+                                let v_idx = col_mat_base | z
+                                let mat_u: u32 = if is_mixed {
+                                    int.widen(c.materials[v_idx])
+                                } else {
+                                    homo_mat_u
+                                }
+                                let dmg_u: u32 = if has_damage {
+                                    voxel_damage_at(c, v_idx) << 8u32
+                                } else {
+                                    0u32
+                                }
+                                scratch.slice_keys[(z << 5) | x] = mat_u | dmg_u | ao_hi
+                                m = m & (m - 1u32)
+                            }
+                        }
+                    } else if is_mixed && !has_damage {
+                        while m != 0 {
+                            let z: u64 = int.widen(int.trailing_zeros(m))
+                            scratch.slice_bits[z] = scratch.slice_bits[z] | x_bit
+                            let ao_u: u32 = if ((occ_union >> z) & 7u64) == 0 {
+                                0xFFu32
+                            } else {
+                                ao_from_y_cols(
+                                    int.truncate((col_l >> z) & 7u64),
+                                    int.truncate((col_c >> z) & 7u64),
+                                    int.truncate((col_r >> z) & 7u64),
+                                    mirror_v,
+                                )
+                            }
+                            let mat_u: u32 = int.widen(c.materials[col_mat_base | z])
+                            scratch.slice_keys[(z << 5) | x] = mat_u | (ao_u << 10u32)
+                            m = m & (m - 1u32)
+                        }
                     } else {
-                        0u32
+                        while m != 0 {
+                            let z: u64 = int.widen(int.trailing_zeros(m))
+                            scratch.slice_bits[z] = scratch.slice_bits[z] | x_bit
+                            let ao_u: u32 = if ((occ_union >> z) & 7u64) == 0 {
+                                0xFFu32
+                            } else {
+                                ao_from_y_cols(
+                                    int.truncate((col_l >> z) & 7u64),
+                                    int.truncate((col_c >> z) & 7u64),
+                                    int.truncate((col_r >> z) & 7u64),
+                                    mirror_v,
+                                )
+                            }
+                            let v_idx = col_mat_base | z
+                            let mat_u: u32 = if is_mixed {
+                                int.widen(c.materials[v_idx])
+                            } else {
+                                homo_mat_u
+                            }
+                            let dmg_u: u32 = if has_damage {
+                                voxel_damage_at(c, v_idx) << 8u32
+                            } else {
+                                0u32
+                            }
+                            scratch.slice_keys[(z << 5) | x] = mat_u | dmg_u | (ao_u << 10u32)
+                            m = m & (m - 1u32)
+                        }
                     }
-                    let ao_u: u32 = int.widen(ao)
-                    scratch.slice_ao[z_off | x] = ao
-                    scratch.slice_keys[z_off | x] = mat_u | (dmg_u << 8u32) | (ao_u << 10u32)
-                    m = m & (m - 1)
                 }
+                v_or = v_or | slice_v_mask
+                greedy_merge_slice(dir, y, slice_v_mask, mut scratch, mats, emit_quad4, mut out)
             }
-            greedy_merge_slice(dir, y, mut scratch, mats, emit_quad4, mut out)
+            set_face_aabb_from_masks(mut out, dir_u, u_or, int.truncate(s_mask), v_or)
         }
         out.face_count[dir_u] = out.quad_count - out.face_begin[dir_u]
     }
-    // Faces 2 (+X) and 3 (-X): s = x, v = y, u = z.
+    let x_slices: Inline[u64, 2] = [active.px_x, active.nx_x]
+    let x_y_masks: Inline[u64, 2] = [active.px_y, active.nx_y]
     for dir_u in 2u64 .. 4u64 {
         let dir: u8 = int.truncate(dir_u)
         out.face_begin[dir_u] = out.quad_count
-        let f_base = dir_u * 1024
-        let mut slices = active[dir_u]
-        while slices != 0 {
-            let x: u64 = int.widen(int.trailing_zeros(slices))
-            slices = slices & (slices - 1)
-            let px_air = if dir == FACE_PX {
-                x + 2
-            } else {
-                x
-            }
-            for y in 0u64 .. 32u64 {
-                let mut m = scratch.face_masks[f_base + ((y << 5) | x)]
-                scratch.slice_bits[y] = m
-                if m == 0 {
-                    continue
+        let s_mask = x_slices[dir_u - 2]
+        if s_mask != 0 {
+            let f_base = dir_u * 1024
+            let mirror_u = dir == FACE_NX
+            let y_candidates = x_y_masks[dir_u - 2]
+            let mut u_or: u32 = 0
+            let mut v_or: u32 = 0
+            let mut slices = s_mask
+            while slices != 0 {
+                let x: u64 = int.widen(int.trailing_zeros(slices))
+                slices = slices & (slices - 1)
+                let px_air = if dir == FACE_PX {
+                    x + 2
+                } else {
+                    x
                 }
-                let py = y + 1
-                let col_c = scratch.pad_occ[py * PAD_STRIDE + px_air]
-                let col_d = scratch.pad_occ[(py - 1) * PAD_STRIDE + px_air]
-                let col_u = scratch.pad_occ[(py + 1) * PAD_STRIDE + px_air]
-                let occ_union = col_c | col_d | col_u
-                let y_off = y << 5
-                while m != 0 {
-                    let z: u64 = int.widen(int.trailing_zeros(m))
-                    let ao: u8 = if ((occ_union >> z) & 7) == 0 {
-                        0xFFu8
-                    } else {
-                        compute_face_ao(scratch.pad_occ, x, y, z, dir)
+                let x_mat = x << 5
+                let mut slice_v_mask: u32 = 0
+                let mut y_rem = y_candidates
+                while y_rem != 0 {
+                    let y32 = int.trailing_zeros(y_rem)
+                    y_rem = y_rem & (y_rem - 1)
+                    let y: u64 = int.widen(y32)
+                    let mut m = scratch.face_masks[f_base + ((y << 5) | x)]
+                    if m == 0 {
+                        continue
                     }
-                    let mat_u: u32 = int.widen(chunk_material(c, x, y, z))
-                    let dmg_u: u32 = if has_damage {
-                        int.widen(chunk_damage(c, x, y, z))
+                    scratch.slice_bits[y] = m
+                    u_or = u_or | m
+                    slice_v_mask = slice_v_mask | (1u32 << y32)
+                    let py = y + 1
+                    let col_c = scratch.pad_occ[py * PAD_STRIDE + px_air]
+                    let col_d = scratch.pad_occ[(py - 1) * PAD_STRIDE + px_air]
+                    let col_u = scratch.pad_occ[(py + 1) * PAD_STRIDE + px_air]
+                    let occ_union = col_c | col_d | col_u
+                    let y_off = y << 5
+                    let col_mat_base = (y << 10) | x_mat
+                    let ao_hi: u32 = 0xFFu32 << 10u32
+                    if occ_union == 0 {
+                        if is_mixed && !has_damage {
+                            while m != 0 {
+                                let z: u64 = int.widen(int.trailing_zeros(m))
+                                let mat_u: u32 = int.widen(c.materials[col_mat_base | z])
+                                scratch.slice_keys[y_off | z] = mat_u | ao_hi
+                                m = m & (m - 1u32)
+                            }
+                        } else {
+                            while m != 0 {
+                                let z: u64 = int.widen(int.trailing_zeros(m))
+                                let v_idx = col_mat_base | z
+                                let mat_u: u32 = if is_mixed {
+                                    int.widen(c.materials[v_idx])
+                                } else {
+                                    homo_mat_u
+                                }
+                                let dmg_u: u32 = if has_damage {
+                                    voxel_damage_at(c, v_idx) << 8u32
+                                } else {
+                                    0u32
+                                }
+                                scratch.slice_keys[y_off | z] = mat_u | dmg_u | ao_hi
+                                m = m & (m - 1u32)
+                            }
+                        }
+                    } else if is_mixed && !has_damage {
+                        while m != 0 {
+                            let z: u64 = int.widen(int.trailing_zeros(m))
+                            let ao_u: u32 = if ((occ_union >> z) & 7u64) == 0 {
+                                0xFFu32
+                            } else {
+                                ao_from_3x3(
+                                    int.truncate((col_d >> z) & 7u64),
+                                    int.truncate((col_c >> z) & 7u64),
+                                    int.truncate((col_u >> z) & 7u64),
+                                    mirror_u,
+                                )
+                            }
+                            let mat_u: u32 = int.widen(c.materials[col_mat_base | z])
+                            scratch.slice_keys[y_off | z] = mat_u | (ao_u << 10u32)
+                            m = m & (m - 1u32)
+                        }
                     } else {
-                        0u32
+                        while m != 0 {
+                            let z: u64 = int.widen(int.trailing_zeros(m))
+                            let ao_u: u32 = if ((occ_union >> z) & 7u64) == 0 {
+                                0xFFu32
+                            } else {
+                                ao_from_3x3(
+                                    int.truncate((col_d >> z) & 7u64),
+                                    int.truncate((col_c >> z) & 7u64),
+                                    int.truncate((col_u >> z) & 7u64),
+                                    mirror_u,
+                                )
+                            }
+                            let v_idx = col_mat_base | z
+                            let mat_u: u32 = if is_mixed {
+                                int.widen(c.materials[v_idx])
+                            } else {
+                                homo_mat_u
+                            }
+                            let dmg_u: u32 = if has_damage {
+                                voxel_damage_at(c, v_idx) << 8u32
+                            } else {
+                                0u32
+                            }
+                            scratch.slice_keys[y_off | z] = mat_u | dmg_u | (ao_u << 10u32)
+                            m = m & (m - 1u32)
+                        }
                     }
-                    let ao_u: u32 = int.widen(ao)
-                    scratch.slice_ao[y_off | z] = ao
-                    scratch.slice_keys[y_off | z] = mat_u | (dmg_u << 8u32) | (ao_u << 10u32)
-                    m = m & (m - 1)
                 }
+                v_or = v_or | slice_v_mask
+                greedy_merge_slice(dir, x, slice_v_mask, mut scratch, mats, emit_quad4, mut out)
             }
-            greedy_merge_slice(dir, x, mut scratch, mats, emit_quad4, mut out)
+            set_face_aabb_from_masks(mut out, dir_u, int.truncate(s_mask), v_or, u_or)
         }
         out.face_count[dir_u] = out.quad_count - out.face_begin[dir_u]
     }
-    // Faces 4 (+Z) and 5 (-Z): s = z, v = y, u = x.
+    let z_y_masks: Inline[u64, 2] = [active.pz_y, active.nz_y]
+    let z_slices: Inline[u32, 2] = [active.pz_z, active.nz_z]
+    let zero_simd: Simd[u64, 4] = simd.splat(0u64)
     for dir_u in 4u64 .. 6u64 {
         let dir: u8 = int.truncate(dir_u)
         out.face_begin[dir_u] = out.quad_count
-        let f_base = dir_u * 1024
-        list.fill_slice(mut scratch.z_slice_masks, 0, CHUNK_COLS, 0)
-        let mut active_z_mask: u32 = 0
-        for y in 0u64 .. 32u64 {
-            let y_row = y << 5
-            for x in 0u64 .. 32u64 {
-                let mut m = scratch.face_masks[f_base + (y_row | x)]
-                if m == 0 {
-                    continue
-                }
-                active_z_mask = active_z_mask | m
-                let x_bit: u32 = 1u32 << (int.truncate(x) : u32)
-                while m != 0 {
-                    let z: u64 = int.widen(int.trailing_zeros(m))
-                    let idx = (z << 5) | y
-                    scratch.z_slice_masks[idx] = scratch.z_slice_masks[idx] | x_bit
-                    m = m & (m - 1)
-                }
-            }
-        }
-        while active_z_mask != 0 {
-            let z: u64 = int.widen(int.trailing_zeros(active_z_mask))
-            active_z_mask = active_z_mask & (active_z_mask - 1)
-            let z_off = z << 5
-            for y in 0u64 .. 32u64 {
-                let mut m = scratch.z_slice_masks[z_off | y]
-                scratch.slice_bits[y] = m
-                if m == 0 {
-                    continue
-                }
-                let y_off = y << 5
-                while m != 0 {
-                    let x: u64 = int.widen(int.trailing_zeros(m))
-                    let ao = compute_face_ao(scratch.pad_occ, x, y, z, dir)
-                    let mat_u: u32 = int.widen(chunk_material(c, x, y, z))
-                    let dmg_u: u32 = if has_damage {
-                        int.widen(chunk_damage(c, x, y, z))
-                    } else {
-                        0u32
+        let active_z_all = z_slices[dir_u - 4]
+        if active_z_all != 0 {
+            let f_base = dir_u * 1024
+            let mirror_u = dir == FACE_NZ
+            let y_candidates = z_y_masks[dir_u - 4]
+            let mut y_rem_t = y_candidates
+            while y_rem_t != 0 {
+                let y: u64 = int.widen(int.trailing_zeros(y_rem_t))
+                y_rem_t = y_rem_t & (y_rem_t - 1)
+                let y_row = y << 5
+                for x in 0u64 .. 32u64 {
+                    let mut m = scratch.face_masks[f_base + (y_row | x)]
+                    if m == 0 {
+                        continue
                     }
-                    let ao_u: u32 = int.widen(ao)
-                    scratch.slice_ao[y_off | x] = ao
-                    scratch.slice_keys[y_off | x] = mat_u | (dmg_u << 8u32) | (ao_u << 10u32)
-                    m = m & (m - 1)
+                    let x_bit: u32 = 1u32 << (int.truncate(x) : u32)
+                    while m != 0 {
+                        let z: u64 = int.widen(int.trailing_zeros(m))
+                        let idx = (z << 5) | y
+                        scratch.z_slice_masks[idx] = scratch.z_slice_masks[idx] | x_bit
+                        m = m & (m - 1u32)
+                    }
                 }
             }
-            greedy_merge_slice(dir, z, mut scratch, mats, emit_quad4, mut out)
+            let mut u_or: u32 = 0
+            let mut v_or: u32 = 0
+            let mut row_bits: Inline[u64, 34] = [0; 34]
+            let mut active_z_mask = active_z_all
+            while active_z_mask != 0 {
+                let z: u64 = int.widen(int.trailing_zeros(active_z_mask))
+                active_z_mask = active_z_mask & (active_z_mask - 1u32)
+                let z_off = z << 5
+                let az: u64 = if dir == FACE_PZ {
+                    z + 2
+                } else {
+                    z
+                }
+                let mut slice_v_mask: u32 = 0
+                let mut y_rem_s = y_candidates
+                while y_rem_s != 0 {
+                    let y32 = int.trailing_zeros(y_rem_s)
+                    y_rem_s = y_rem_s & (y_rem_s - 1)
+                    let y: u64 = int.widen(y32)
+                    let m = scratch.z_slice_masks[z_off | y]
+                    if m != 0 {
+                        scratch.z_slice_masks[z_off | y] = 0
+                        scratch.slice_bits[y] = m
+                        slice_v_mask = slice_v_mask | (1u32 << y32)
+                        u_or = u_or | m
+                    }
+                }
+                let sv64: u64 = int.widen(slice_v_mask)
+                let mut py_needed = sv64 | (sv64 << 1u64) | (sv64 << 2u64)
+                let bit_v: Simd[u64, 4] = simd.splat(1u64 << az)
+                while py_needed != 0 {
+                    let py: u64 = int.widen(int.trailing_zeros(py_needed))
+                    py_needed = py_needed & (py_needed - 1)
+                    row_bits[py] = extract_z_plane_row(scratch.pad_occ, py, az, bit_v, zero_simd)
+                }
+                let mut y_rem_a = slice_v_mask
+                while y_rem_a != 0 {
+                    let y: u64 = int.widen(int.trailing_zeros(y_rem_a))
+                    y_rem_a = y_rem_a & (y_rem_a - 1u32)
+                    let mut m = scratch.slice_bits[y]
+                    let below = row_bits[y]
+                    let middle = row_bits[y + 1]
+                    let above = row_bits[y + 2]
+                    let occ_union = below | middle | above
+                    let y_off = y << 5
+                    let yz_mat = (y << 10) | z
+                    let ao_hi: u32 = 0xFFu32 << 10u32
+                    if occ_union == 0 {
+                        if is_mixed && !has_damage {
+                            while m != 0 {
+                                let x: u64 = int.widen(int.trailing_zeros(m))
+                                let mat_u: u32 = int.widen(c.materials[yz_mat | (x << 5)])
+                                scratch.slice_keys[y_off | x] = mat_u | ao_hi
+                                m = m & (m - 1u32)
+                            }
+                        } else {
+                            while m != 0 {
+                                let x: u64 = int.widen(int.trailing_zeros(m))
+                                let v_idx = yz_mat | (x << 5)
+                                let mat_u: u32 = if is_mixed {
+                                    int.widen(c.materials[v_idx])
+                                } else {
+                                    homo_mat_u
+                                }
+                                let dmg_u: u32 = if has_damage {
+                                    voxel_damage_at(c, v_idx) << 8u32
+                                } else {
+                                    0u32
+                                }
+                                scratch.slice_keys[y_off | x] = mat_u | dmg_u | ao_hi
+                                m = m & (m - 1u32)
+                            }
+                        }
+                    } else if is_mixed && !has_damage {
+                        while m != 0 {
+                            let x: u64 = int.widen(int.trailing_zeros(m))
+                            let ao_u: u32 = if ((occ_union >> x) & 7u64) == 0 {
+                                0xFFu32
+                            } else {
+                                ao_from_3x3(
+                                    int.truncate((below >> x) & 7u64),
+                                    int.truncate((middle >> x) & 7u64),
+                                    int.truncate((above >> x) & 7u64),
+                                    mirror_u,
+                                )
+                            }
+                            let mat_u: u32 = int.widen(c.materials[yz_mat | (x << 5)])
+                            scratch.slice_keys[y_off | x] = mat_u | (ao_u << 10u32)
+                            m = m & (m - 1u32)
+                        }
+                    } else {
+                        while m != 0 {
+                            let x: u64 = int.widen(int.trailing_zeros(m))
+                            let ao_u: u32 = if ((occ_union >> x) & 7u64) == 0 {
+                                0xFFu32
+                            } else {
+                                ao_from_3x3(
+                                    int.truncate((below >> x) & 7u64),
+                                    int.truncate((middle >> x) & 7u64),
+                                    int.truncate((above >> x) & 7u64),
+                                    mirror_u,
+                                )
+                            }
+                            let v_idx = yz_mat | (x << 5)
+                            let mat_u: u32 = if is_mixed {
+                                int.widen(c.materials[v_idx])
+                            } else {
+                                homo_mat_u
+                            }
+                            let dmg_u: u32 = if has_damage {
+                                voxel_damage_at(c, v_idx) << 8u32
+                            } else {
+                                0u32
+                            }
+                            scratch.slice_keys[y_off | x] = mat_u | dmg_u | (ao_u << 10u32)
+                            m = m & (m - 1u32)
+                        }
+                    }
+                }
+                v_or = v_or | slice_v_mask
+                greedy_merge_slice(dir, z, slice_v_mask, mut scratch, mats, emit_quad4, mut out)
+            }
+            set_face_aabb_from_masks(mut out, dir_u, u_or, v_or, active_z_all)
         }
         out.face_count[dir_u] = out.quad_count - out.face_begin[dir_u]
     }
+}
+
+fn emit_homogeneous_solid_isolated(
+    mat_id: u32,
+    mats: MaterialTable,
+    emit_quad4: bool,
+    mut out: MeshPass,
+) noalloc {
+    let mat_idx: u64 = int.widen(mat_id)
+    let em: u32 = if mats.emissive[mat_idx] {
+        1u32 << 30u32
+    } else {
+        0u32
+    }
+    let tint: u32 = int.widen(mats.tint_id[mat_idx])
+    let w1 = 0xFFu32 | (mat_id << 8u32) | (15u32 << 20u32) | (tint << 24u32)
+    let wh_bits: u32 = (31u32 << 15u32) | (31u32 << 20u32)
+    let q4_hi: u32 = (mat_id & 0x7Fu32) << 25u32
+    let pos_per_dir: Inline[u32, 6] = [31u32 << 5u32, 0u32, 31u32, 0u32, 31u32 << 10u32, 0u32]
+    for dir_u in 0u64 .. 6u64 {
+        let dir32: u32 = int.truncate(dir_u)
+        let pos_wh = pos_per_dir[dir_u] | wh_bits
+        let w0 = pos_wh | (dir32 << 25u32) | em
+        let quad: u64 = int.widen(w0) | ((int.widen(w1) : u64) << 32u64)
+        if !list.put_word_le_within(mut out.quad8_bytes, quad) {
+            fail("mesh pass output capacity exceeded")
+        }
+        if emit_quad4 {
+            let q4 = pos_wh | q4_hi
+            if !list.put_word_le_within(mut out.quad4_bytes, q4) {
+                fail("mesh pass output capacity exceeded")
+            }
+        }
+        out.face_begin[dir_u] = dir32
+        out.face_count[dir_u] = 1u32
+    }
+    out.face_aabb_min = [0, 31, 0, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 31, 0, 0, 0]
+    out.face_aabb_max = [32, 32, 32, 32, 1, 32, 32, 32, 32, 1, 32, 32, 32, 32, 32, 32, 32, 1]
+    out.quad_count = 6u32
 }
 
 fn reset_mesh_output(mut out: MeshPass) {
@@ -886,7 +1294,7 @@ fn mesh_from_padded(
     c: Chunk,
     mats: MaterialTable,
     emit_quad4: bool,
-    has_transparent: bool,
+    run_transparent: bool,
     mut scratch: MesherScratch,
     mut out: MeshOutput,
 ) {
@@ -895,14 +1303,16 @@ fn mesh_from_padded(
         scratch.pad_occ,
         false,
         mut scratch.face_masks,
+        mut scratch.slice_bits,
     )
     mesh_culled_faces(opaque_slices, c, mats, emit_quad4, mut scratch, mut out.opaque_pass)
-    if has_transparent {
+    if run_transparent {
         let transparent = cull_faces_simd(
             scratch.pad_solid,
             scratch.pad_occ,
             true,
             mut scratch.face_masks,
+            mut scratch.slice_bits,
         )
         mesh_culled_faces(transparent, c, mats, emit_quad4, mut scratch, mut out.transparent_pass)
     }
@@ -922,11 +1332,32 @@ pub fn mesh_chunk(
         return
     }
     let has_transparent = has_transparent_materials(mats)
-    assemble_padded_isolated(c, mats, has_transparent, mut scratch.pad_occ)
-    if has_transparent {
-        assemble_padded_isolated(c, mats, false, mut scratch.pad_solid)
+    if c.homogeneous_mat != HOMO_MIXED && list.len(c.damage_2b) == 0 {
+        let mat_u: u32 = int.widen(c.homogeneous_mat)
+        if has_transparent && material_is_transparent(mats, c.homogeneous_mat) {
+            emit_homogeneous_solid_isolated(mat_u, mats, emit_quad4, mut out.transparent_pass)
+        } else {
+            emit_homogeneous_solid_isolated(mat_u, mats, emit_quad4, mut out.opaque_pass)
+        }
+        return
     }
-    mesh_from_padded(c, mats, emit_quad4, has_transparent, mut scratch, mut out)
+    zero_pad_border(mut scratch.pad_occ)
+    let run_transparent = if has_transparent {
+        let found = fill_interior_with_transparent(
+            c,
+            mats,
+            mut scratch.pad_occ,
+            mut scratch.pad_solid,
+        )
+        if found {
+            zero_pad_border(mut scratch.pad_solid)
+        }
+        found
+    } else {
+        fill_interior_opaque_only(c, mut scratch.pad_occ)
+        false
+    }
+    mesh_from_padded(c, mats, emit_quad4, run_transparent, mut scratch, mut out)
 }
 
 /// Mesh a chunk inside a World with exact 26-neighbor boundary culling and AO under `bound bytes 0`.
@@ -947,10 +1378,23 @@ pub fn mesh_world_chunk(
         }
         let nb = gather_neighbors(w, coord)
         let has_transparent = has_transparent_materials(mats)
-        assemble_padded_world(c, w, nb, mats, has_transparent, mut scratch.pad_occ)
-        if has_transparent {
-            assemble_padded_world(c, w, nb, mats, false, mut scratch.pad_solid)
+        let run_transparent = if has_transparent {
+            let found = fill_interior_with_transparent(
+                c,
+                mats,
+                mut scratch.pad_occ,
+                mut scratch.pad_solid,
+            )
+            fill_world_borders(w, nb, mats, true, mut scratch.pad_occ)
+            if found {
+                fill_world_borders(w, nb, mats, false, mut scratch.pad_solid)
+            }
+            found
+        } else {
+            fill_interior_opaque_only(c, mut scratch.pad_occ)
+            fill_world_borders(w, nb, mats, false, mut scratch.pad_occ)
+            false
         }
-        mesh_from_padded(c, mats, emit_quad4, has_transparent, mut scratch, mut out)
+        mesh_from_padded(c, mats, emit_quad4, run_transparent, mut scratch, mut out)
     }
 }
