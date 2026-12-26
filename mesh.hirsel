@@ -366,12 +366,16 @@ fn cull_faces_simd(
     opaque_cells: List[u64],
     transparent: bool,
     mut face_masks: List[u32],
-) noalloc {
+) -> Inline[u64, 4] noalloc {
+    let mut active: Inline[u64, 4] = [0; 4]
+    let zero: Simd[u64, 4] = simd.splat(0u64)
     let pmask: Simd[u64, 4] = simd.splat(P_MASK_32)
     let mut y: u64 = 1
     while y <= 32 {
         let row = y * PAD_STRIDE
         let f_row = (y - 1) << 5
+        let mut row_py = zero
+        let mut row_ny = zero
         let mut x: u64 = 1
         while x <= 32 {
             let cur: Simd[u64, 4] = list.lanes(blockers, row + x)
@@ -386,6 +390,10 @@ fn cull_faces_simd(
             let nx: Simd[u64, 4] = (solid & ~list.lanes(blockers, row + x - 1)) >> 1u64
             let pz: Simd[u64, 4] = (solid & ~(cur >> 1u64)) >> 1u64
             let nz: Simd[u64, 4] = (solid & ~(cur << 1u64)) >> 1u64
+            row_py = row_py | py
+            row_ny = row_ny | ny
+            active[2] = active[2] | (simd.bitmask(~simd.eq(px, zero)) << (x - 1))
+            active[3] = active[3] | (simd.bitmask(~simd.eq(nx, zero)) << (x - 1))
             let off = f_row | (x - 1)
             store_u32x4_from_u64x4(mut face_masks, off, py)
             store_u32x4_from_u64x4(mut face_masks, 1024 + off, ny)
@@ -395,13 +403,27 @@ fn cull_faces_simd(
             store_u32x4_from_u64x4(mut face_masks, 5120 + off, nz)
             x += 4
         }
+        if simd.any(row_py) {
+            active[0] = active[0] | (1u64 << (y - 1))
+        }
+        if simd.any(row_ny) {
+            active[1] = active[1] | (1u64 << (y - 1))
+        }
         y += 1
     }
+    active
 }
 
 fn pad_bit(pad_occ: List[u64], px: u64, py: u64, pz: u64) -> u32 noalloc {
     let shift: u64 = pz
     int.truncate((pad_occ[py * PAD_STRIDE + px] >> shift) & 1u64)
+}
+
+fn z_ao_window(pad_occ: List[u64], i: u64, az: u64) -> u32 noalloc {
+    let left = (pad_occ[i - 1] >> az) & 1
+    let center = (pad_occ[i] >> az) & 1
+    let right = (pad_occ[i + 1] >> az) & 1
+    int.truncate(left | (center << 1) | (right << 2))
 }
 
 // Compute 4x2-bit baked AO for a face at local (x, y, z) facing `dir`, in Quad8 corner order.
@@ -456,14 +478,21 @@ fn compute_face_ao(pad_occ: List[u64], x: u64, y: u64, z: u64, dir: u8) -> u8 no
         c01 = pad_bit(pad_occ, ax, ay + 1, az - 1)
     } else {
         // U = X, V = Y
-        u_m = pad_bit(pad_occ, ax - 1, ay, az)
-        u_p = pad_bit(pad_occ, ax + 1, ay, az)
-        v_m = pad_bit(pad_occ, ax, ay - 1, az)
-        v_p = pad_bit(pad_occ, ax, ay + 1, az)
-        c00 = pad_bit(pad_occ, ax - 1, ay - 1, az)
-        c10 = pad_bit(pad_occ, ax + 1, ay - 1, az)
-        c11 = pad_bit(pad_occ, ax + 1, ay + 1, az)
-        c01 = pad_bit(pad_occ, ax - 1, ay + 1, az)
+        let i = ay * PAD_STRIDE + ax
+        let below = z_ao_window(pad_occ, i - PAD_STRIDE, az)
+        let middle = z_ao_window(pad_occ, i, az)
+        let above = z_ao_window(pad_occ, i + PAD_STRIDE, az)
+        if (below | middle | above) == 0 {
+            return 0xFFu8
+        }
+        u_m = middle & 1
+        u_p = middle >> 2
+        v_m = (below >> 1) & 1
+        v_p = (above >> 1) & 1
+        c00 = below & 1
+        c10 = below >> 2
+        c11 = above >> 2
+        c01 = above & 1
     }
     // AO at the world-frame tangent corners (-U, -V), (+U, -V), (+U, +V), (-U, +V).
     let a00 = corner_ao(u_m, v_m, c00)
@@ -479,17 +508,6 @@ fn compute_face_ao(pad_occ: List[u64], x: u64, y: u64, z: u64, dir: u8) -> u8 no
     } else {
         int.truncate(a00 | (a10 << 2u32) | (a11 << 4u32) | (a01 << 6u32))
     }
-}
-
-fn write_u32_le_within(mut out: Bytes, word: u32) noalloc {
-    let b0: u8 = int.truncate(word & 0xFFu32)
-    let b1: u8 = int.truncate((word >> 8u32) & 0xFFu32)
-    let b2: u8 = int.truncate((word >> 16u32) & 0xFFu32)
-    let b3: u8 = int.truncate((word >> 24u32) & 0xFFu32)
-    let _ = list.push_within(mut out, b0)
-    let _ = list.push_within(mut out, b1)
-    let _ = list.push_within(mut out, b2)
-    let _ = list.push_within(mut out, b3)
 }
 
 fn update_face_aabb(
@@ -591,8 +609,8 @@ fn emit_quad(
         || (emit_quad4 && list.capacity(out.quad4_bytes) - list.len(out.quad4_bytes) < 4) {
         fail("mesh pass output capacity exceeded")
     }
-    write_u32_le_within(mut out.quad8_bytes, w0)
-    write_u32_le_within(mut out.quad8_bytes, w1)
+    let quad: u64 = int.widen(w0) | ((int.widen(w1) : u64) << 32)
+    assert(list.put_word_le_within(mut out.quad8_bytes, quad))
     if emit_quad4 {
         let q4 = pack_quad4(
             int.truncate(qx),
@@ -602,7 +620,7 @@ fn emit_quad(
             int.truncate(h - 1),
             mat_id & 0x7Fu32,
         )
-        write_u32_le_within(mut out.quad4_bytes, q4)
+        assert(list.put_word_le_within(mut out.quad4_bytes, q4))
     }
     update_face_aabb(
         mut out,
@@ -676,6 +694,7 @@ fn greedy_merge_slice(
 
 // Bake AO and merge the culled faces with the same quad layout in both passes.
 fn mesh_culled_faces(
+    active: Inline[u64, 4],
     c: Chunk,
     mats: MaterialTable,
     emit_quad4: bool,
@@ -690,15 +709,11 @@ fn mesh_culled_faces(
         let dir: u8 = int.truncate(dir_u)
         out.face_begin[dir_u] = out.quad_count
         let f_base = dir_u * 1024
-        for y in 0u64 .. 32u64 {
-            let mut any_bits: u32 = 0
+        let mut slices = active[dir_u]
+        while slices != 0 {
+            let y: u64 = int.widen(int.trailing_zeros(slices))
+            slices = slices & (slices - 1)
             let y_row = y << 5
-            for x in 0u64 .. 32u64 {
-                any_bits = any_bits | scratch.face_masks[f_base + (y_row | x)]
-            }
-            if any_bits == 0 {
-                continue
-            }
             let py_air = if dir == FACE_PY {
                 y + 2
             } else {
@@ -721,7 +736,7 @@ fn mesh_culled_faces(
                     let z: u64 = int.widen(int.trailing_zeros(m))
                     scratch.slice_bits[z] = scratch.slice_bits[z] | x_bit
                     let z_off = z << 5
-                    let ao: u8 = if occ_union == 0 {
+                    let ao: u8 = if ((occ_union >> z) & 7) == 0 {
                         0xFFu8
                     } else {
                         compute_face_ao(scratch.pad_occ, x, y, z, dir)
@@ -747,23 +762,18 @@ fn mesh_culled_faces(
         let dir: u8 = int.truncate(dir_u)
         out.face_begin[dir_u] = out.quad_count
         let f_base = dir_u * 1024
-        for x in 0u64 .. 32u64 {
-            let mut any_bits: u32 = 0
-            for y in 0u64 .. 32u64 {
-                let m = scratch.face_masks[f_base + ((y << 5) | x)]
-                scratch.slice_bits[y] = m
-                any_bits = any_bits | m
-            }
-            if any_bits == 0 {
-                continue
-            }
+        let mut slices = active[dir_u]
+        while slices != 0 {
+            let x: u64 = int.widen(int.trailing_zeros(slices))
+            slices = slices & (slices - 1)
             let px_air = if dir == FACE_PX {
                 x + 2
             } else {
                 x
             }
             for y in 0u64 .. 32u64 {
-                let mut m = scratch.slice_bits[y]
+                let mut m = scratch.face_masks[f_base + ((y << 5) | x)]
+                scratch.slice_bits[y] = m
                 if m == 0 {
                     continue
                 }
@@ -775,7 +785,7 @@ fn mesh_culled_faces(
                 let y_off = y << 5
                 while m != 0 {
                     let z: u64 = int.widen(int.trailing_zeros(m))
-                    let ao: u8 = if occ_union == 0 {
+                    let ao: u8 = if ((occ_union >> z) & 7) == 0 {
                         0xFFu8
                     } else {
                         compute_face_ao(scratch.pad_occ, x, y, z, dir)
@@ -880,11 +890,21 @@ fn mesh_from_padded(
     mut scratch: MesherScratch,
     mut out: MeshOutput,
 ) {
-    cull_faces_simd(scratch.pad_occ, scratch.pad_occ, false, mut scratch.face_masks)
-    mesh_culled_faces(c, mats, emit_quad4, mut scratch, mut out.opaque_pass)
+    let opaque_slices = cull_faces_simd(
+        scratch.pad_occ,
+        scratch.pad_occ,
+        false,
+        mut scratch.face_masks,
+    )
+    mesh_culled_faces(opaque_slices, c, mats, emit_quad4, mut scratch, mut out.opaque_pass)
     if has_transparent {
-        cull_faces_simd(scratch.pad_solid, scratch.pad_occ, true, mut scratch.face_masks)
-        mesh_culled_faces(c, mats, emit_quad4, mut scratch, mut out.transparent_pass)
+        let transparent = cull_faces_simd(
+            scratch.pad_solid,
+            scratch.pad_occ,
+            true,
+            mut scratch.face_masks,
+        )
+        mesh_culled_faces(transparent, c, mats, emit_quad4, mut scratch, mut out.transparent_pass)
     }
 }
 

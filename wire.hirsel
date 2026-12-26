@@ -43,34 +43,59 @@ fn chunk_mat_at_linear(c: Chunk, idx: u64) -> u8 noalloc {
     }
 }
 
+const BYTE_LANES: u64 = 0x0101010101010101
+
+fn material_word(c: Chunk, idx: u64) -> u64 noalloc {
+    if c.homogeneous_mat == HOMO_MIXED {
+        list.word_le(c.materials, idx)
+    } else if c.homogeneous_mat == HOMO_AIR {
+        0
+    } else {
+        int.widen(c.homogeneous_mat) * BYTE_LANES
+    }
+}
+
+fn put_run(mut out: Bytes, sym: u8, run: u64) noalloc {
+    if run < 128 {
+        let pair: u16 = int.widen(sym) | ((int.truncate(run) : u16) << 8)
+        assert(list.put_word_le_within(mut out, pair))
+    } else {
+        assert(list.push_within(mut out, sym))
+        result.unwrap(bitpack.put_uleb128(mut out, run, RUN_LENGTH))
+    }
+}
+
 /// Encode a chunk's 32,768 materials (optionally XOR'd against `base` when `use_base` is true)
 /// as `(val: u8, run_len: varint)` RLE.
 pub fn encode_chunk_rle(c: Chunk, use_base: bool, base: Chunk, mut out_rle: Bytes) {
     list.clear(mut out_rle)
+    list.reserve(mut out_rle, 2 * CHUNK_VOXELS)
+    let mut start: u64 = 0
+    let mut sym: u8 = 0
     let mut idx: u64 = 0
     while idx < CHUNK_VOXELS {
-        let v = if use_base {
-            chunk_mat_at_linear(c, idx) ^ chunk_mat_at_linear(base, idx)
-        } else {
-            chunk_mat_at_linear(c, idx)
+        let mut word = material_word(c, idx)
+        if use_base {
+            word = word ^ material_word(base, idx)
         }
-        let mut run: u64 = 1
-        while idx + run < CHUNK_VOXELS {
-            let nv = if use_base {
-                chunk_mat_at_linear(c, idx + run) ^ chunk_mat_at_linear(base, idx + run)
-            } else {
-                chunk_mat_at_linear(c, idx + run)
-            }
-            if nv != v {
+        let mut shift: u64 = 0
+        while shift < 64 {
+            let diff = (word ^ (int.widen(sym) * BYTE_LANES)) >> shift
+            if diff == 0 {
                 break
             }
-            run += 1
+            shift += int.widen(int.trailing_zeros(diff)) & ~7u64
+            let boundary = idx + (shift >> 3)
+            if boundary != start {
+                put_run(mut out_rle, sym, boundary - start)
+            }
+            start = boundary
+            sym = int.truncate(word >> shift)
+            shift += 8
         }
-        list.push(mut out_rle, v)
-        list.reserve(mut out_rle, result.unwrap(bitpack.uleb128_len(run, RUN_LENGTH)))
-        result.unwrap(bitpack.put_uleb128(mut out_rle, run, RUN_LENGTH))
-        idx += run
+        idx += 8
     }
+    put_run(mut out_rle, sym, CHUNK_VOXELS - start)
 }
 
 /// Fused zero-allocation RLE (and optional XOR-delta) decode directly into a preallocated mixed Chunk.
@@ -95,16 +120,30 @@ pub fn decode_chunk_rle_into(
     while idx < CHUNK_VOXELS {
         let sym: u8 = bitpack.take_le(mut reader) ?=> |_| Truncated
         let run = bitpack.take_uleb128(mut reader, RUN_LENGTH) ?=> |_| Truncated
-        if run == 0 || idx + run > CHUNK_VOXELS {
+        if run == 0 || run > CHUNK_VOXELS - idx {
             return Error(InvalidRun)
         }
         let end = idx + run
-        while idx < end {
-            let mat = if is_xor_delta {
-                sym ^ chunk_mat_at_linear(base, idx)
-            } else {
-                sym
+        if !is_xor_delta {
+            list.fill_slice(mut dst.materials, idx, run, sym)
+            if sym != MAT_AIR {
+                let first = idx >> 5
+                let last = (end - 1) >> 5
+                let head = FULL_U32 << (int.truncate(idx & 31) : u32)
+                let tail = FULL_U32 >> (int.truncate(31 - ((end - 1) & 31)) : u32)
+                if first == last {
+                    dst.occ_l0[first] = dst.occ_l0[first] | (head & tail)
+                } else {
+                    dst.occ_l0[first] = dst.occ_l0[first] | head
+                    list.fill_slice(mut dst.occ_l0, first + 1, last - first - 1, FULL_U32)
+                    dst.occ_l0[last] = tail
+                }
             }
+            idx = end
+            continue
+        }
+        while idx < end {
+            let mat = sym ^ chunk_mat_at_linear(base, idx)
             dst.materials[idx] = mat
             if mat != MAT_AIR {
                 let col = idx >> 5

@@ -964,6 +964,46 @@ fn m2_ao_lands_on_each_layout_corner() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn m4_z_faces_match_all_tangent_neighborhoods() -> Result[(), ()] {
+    let mut scratch = mesher_scratch_new()
+    let mut out = mesh_output_new(8192, 0)
+    let w = world_new()
+    let isolated = MeshOracle(
+        use_world: false,
+        coord: ChunkCoord(x: 0, y: 0, z: 0),
+        transparent_ids: [0, 0],
+    )
+    for side in 0u64 .. 2u64 {
+        let mut c = chunk_mixed_empty()
+        for mask in 0u64 .. 256u64 {
+            let x = (mask & 7) * 4
+            let y = ((mask >> 3) & 7) * 4
+            let z = (mask >> 6) * 10
+            let _ = chunk_set_voxel(mut c, x + 1, y + 1, z + side, TEST_MAT_STONE)
+            for bit in 0u64 .. 8u64 {
+                if (mask & (1u64 << bit)) != 0 {
+                    let cell = if bit < 4 {
+                        bit
+                    } else {
+                        bit + 1
+                    }
+                    let _ = chunk_set_voxel(
+                        mut c,
+                        x + cell % 3,
+                        y + cell / 3,
+                        z + 1 - side,
+                        TEST_MAT_TIMBER,
+                    )
+                }
+            }
+        }
+        mesh_chunk(c, test_materials(), true, mut scratch, mut out)
+        verify_mesh_against_oracle(c, w, isolated, Opaque, out.opaque_pass)
+    }
+    Ok(())
+}
+
 /// V2: Catches greedy meshing omissions/overlaps/AO errors and hierarchical DDA mismatches
 /// against independent brute-force face rasterization and voxel-by-voxel L0 walking.
 @test

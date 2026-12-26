@@ -29,6 +29,7 @@ jobs:
         hirsel.ai/voxel@1/voxel/a2_collapse_matches_ground_bfs
         hirsel.ai/voxel@1/voxel/a2_debris_occurrence_exhaustion_precedes_world_mutation
         hirsel.ai/voxel@1/voxel/a2_debris_occurrences_across_passes_and_drains
+        hirsel.ai/voxel@1/voxel/a2_detached_merge_is_stable_across_partial_pairs
         hirsel.ai/voxel@1/voxel/a2_large_detached_plate_budget_and_order
         hirsel.ai/voxel@1/voxel/a2_piece_edited_twice_falls_once
         hirsel.ai/voxel@1/voxel/a2_repeated_edits_match_voxel_model
@@ -40,6 +41,7 @@ jobs:
         hirsel.ai/voxel@1/voxel/m1_y_faces_run_u_along_x
         hirsel.ai/voxel@1/voxel/m2_ao_lands_on_each_layout_corner
         hirsel.ai/voxel@1/voxel/m3_transparent_culling_matches_face_oracle
+        hirsel.ai/voxel@1/voxel/m4_z_faces_match_all_tangent_neighborhoods
         hirsel.ai/voxel@1/voxel/q1_remesh_queue_revisions_and_neighbors
         hirsel.ai/voxel@1/voxel/v1_cross_arch_determinism
         hirsel.ai/voxel@1/voxel/v2_mesh_occupancy_dda_agree
@@ -47,6 +49,7 @@ jobs:
         hirsel.ai/voxel@1/voxel/v6_wire_rle_flate_delta_roundtrip
         hirsel.ai/voxel@1/voxel/wire_decodes_hand_built_frames
         hirsel.ai/voxel@1/voxel/wire_refuses_malformed_frames
+        hirsel.ai/voxel@1/voxel/wire_run_boundaries_match_scalar_bytes_and_occupancy
 
   macos:
     runs-on: macos-26

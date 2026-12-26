@@ -144,13 +144,17 @@ fn measure_mesh_chunk(
         list.push(mut times, t1 - t0)
     }
     assert(quad_area(mout.opaque_pass) == exposed_faces(c))
+    let mut digest = std.sha256.start()
+    voxel.hash_mesh_into(mut digest, mout.opaque_pass)
+    voxel.hash_mesh_into(mut digest, mout.transparent_pass)
+    let checksum = std.sha256.hex_of(std.sha256.finish(digest))
     list.sort_ordered(mut times)
     let med_ns = times[samples / 2]
     let p99_ns = times[(samples * 99) / 100]
     let med_us = med_ns / 1000
     let p99_us = p99_ns / 1000
     write_line(
-        out, "V4 \(label): quads=\(mout.opaque_pass.quad_count) median=\(med_us)us (\(med_ns)ns) p99=\(p99_us)us (\(p99_ns)ns)\n",
+        out, "V4 \(label): quads=\(mout.opaque_pass.quad_count) median=\(med_us)us (\(med_ns)ns) p99=\(p99_us)us (\(p99_ns)ns) hash=\(checksum)\n",
     )
 }
 
@@ -212,6 +216,7 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
     let mut total_cleared: u32 = 0
     let mut total_debris: u32 = 0
     let mut ticks: u32 = 0
+    let mut digest = std.sha256.start()
     loop {
         ticks += 1
         let t0 = host.mono_ns(clock)
@@ -225,6 +230,12 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
         )
         let t1 = host.mono_ns(clock)
         list.push(mut tick_times, t1 - t0)
+        for cmd in out_carves {
+            voxel.hash_carve_cmd_into(mut digest, cmd)
+        }
+        for cmd in out_debris {
+            voxel.hash_debris_cmd_into(mut digest, cmd)
+        }
         total_cleared += res.cleared_voxels
         total_debris += res.debris_clusters
         if res.converged || ticks > 100u32 {
@@ -248,8 +259,53 @@ fn measure_v5_ten_collapses(clock: Clock, out: Stdout, mats: voxel.MaterialTable
     let max_us = max_ns / 1000
     let p99_us = p99_ns / 1000
     let total_us = sum_ns / 1000
+    let checksum = std.sha256.hex_of(std.sha256.finish(digest))
     write_line(
-        out, "V5 10-collapse: ticks=\(ticks) cleared_voxels=\(total_cleared) debris_clusters=\(total_debris) notify=\(notify_us)us tick_p99=\(p99_us)us tick_max=\(max_us)us total=\(total_us)us\n",
+        out, "V5 10-collapse: ticks=\(ticks) cleared_voxels=\(total_cleared) debris_clusters=\(total_debris) notify=\(notify_us)us tick_p99=\(p99_us)us tick_max=\(max_us)us total=\(total_us)us hash=\(checksum)\n",
+    )
+}
+
+fn measure_rle(
+    clock: Clock,
+    out: Stdout,
+    label: String,
+    c: voxel.Chunk,
+    delta: bool,
+    base: voxel.Chunk,
+) waits {
+    let mut encoded: Bytes = list.new()
+    let mut dst = voxel.chunk_mixed_empty()
+    let samples: u64 = 101
+    let mut encode_times: List[u64] = list.with_capacity(samples)
+    let mut decode_times: List[u64] = list.with_capacity(samples)
+    for i in 0u64 .. samples + 10 {
+        let start = host.mono_ns(clock)
+        voxel.encode_chunk_rle(c, delta, base, mut encoded)
+        let middle = host.mono_ns(clock)
+        result
+            .unwrap(voxel.decode_chunk_rle_into(
+            encoded,
+            0,
+            list.len(encoded),
+            delta,
+            base,
+            mut dst,
+        ))
+        let end = host.mono_ns(clock)
+        if i >= 10 {
+            list.push(mut encode_times, middle - start)
+            list.push(mut decode_times, end - middle)
+        }
+    }
+    assert(voxel.chunk_sha256(dst) == voxel.chunk_sha256(c))
+    let mut digest = std.sha256.start()
+    std.sha256.add(mut digest, encoded, 0, list.len(encoded))
+    voxel.hash_chunk_into(mut digest, dst)
+    let checksum = std.sha256.hex_of(std.sha256.finish(digest))
+    list.sort_ordered(mut encode_times)
+    list.sort_ordered(mut decode_times)
+    write_line(
+        out, "RLE \(label): bytes=\(list.len(encoded)) encode=\(encode_times[samples / 2])ns decode=\(decode_times[samples / 2])ns hash=\(checksum)\n",
     )
 }
 
@@ -259,5 +315,9 @@ pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
     measure_mesh_chunk(clock, out, "structure", build_structure_chunk(), mats)
     measure_mesh_chunk(clock, out, "blast_crater", build_crater_chunk(), mats)
     measure_v5_ten_collapses(clock, out, mats)
+    let structure = build_structure_chunk()
+    measure_rle(clock, out, "structure", structure, false, voxel.chunk_air())
+    measure_rle(clock, out, "terrain", build_terrain_chunk(), false, voxel.chunk_air())
+    measure_rle(clock, out, "delta", build_crater_chunk(), true, structure)
     Ok(())
 }

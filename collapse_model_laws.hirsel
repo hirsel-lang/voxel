@@ -438,3 +438,34 @@ fn a2_piece_edited_twice_falls_once() -> Result[(), ()] {
     assert(!world_is_solid(w, 8, 8, 0) && world_is_solid(w, 16, 11, 0))
     Ok(())
 }
+
+@test
+fn a2_detached_merge_is_stable_across_partial_pairs() -> Result[(), ()] {
+    let mut solver = collapse_solver_new(world_new(), 0, 8u16, 129, 1, test_materials())
+    for count in 2u64 .. 130u64 {
+        list.clear(mut solver.finalize.rows)
+        solver.finalize.width = 1
+        solver.finalize.cursor = 0
+        solver.finalize.left = 0
+        solver.finalize.right = 1
+        for i in 0u64 .. count {
+            let row = SortEntry(id: int.truncate(i), key: (i * 13 + count) % 17)
+            list.push(mut solver.finalize.rows, row)
+        }
+        while solver.finalize.width < count {
+            merge_detached_row(mut solver.finalize)
+        }
+        let mut at: u64 = 0
+        for key in 0u64 .. 17u64 {
+            for i in 0u64 .. count {
+                if (i * 13 + count) % 17 == key {
+                    let row = solver.finalize.rows[at]
+                    assert(row.key == key && int.widen(row.id) == i)
+                    at += 1
+                }
+            }
+        }
+        assert(at == list.len(solver.finalize.rows))
+    }
+    Ok(())
+}

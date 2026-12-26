@@ -132,6 +132,12 @@ pub fn wire_decodes_hand_built_frames() -> Result[(), String] {
 @test
 pub fn wire_refuses_malformed_frames() -> Result[(), String] {
     let full = frame(4u8, 0u8, [0x05u8, 0x80u8, 0x80u8, 0x02u8])
+    for flags in 4u8 .. 6u8 {
+        let overflow = frame(flags, 0u8, [1u8, 31, 2, 0xff, 0xff, 0xff, 0xff, 0x7f])
+        if !refused_with(overflow, InvalidRun) {
+            return Error("maximum five-octet run after a partial column not refused")
+        }
+    }
     for n in 0u64 .. WIRE_HEADER_BYTES {
         if !refused_with(list.slice(full, 0, n), Truncated) {
             return Error("short header not refused as truncated")
@@ -196,6 +202,65 @@ pub fn wire_refuses_malformed_frames() -> Result[(), String] {
     let (r, c) = decode(frame(0u8, MAT_AIR, list.new()), chunk_mixed_empty())
     if result.is_ok(r) && !chunk_is_consistent(c) {
         return Error("homogeneous material 0 left solid occupancy over air")
+    }
+    Ok(())
+}
+
+@test
+fn wire_run_boundaries_match_scalar_bytes_and_occupancy() -> Result[(), ()] {
+    let mut encoded: Bytes = list.new()
+    let mut expected: Bytes = list.new()
+    let mut dst = chunk_mixed_empty()
+    let base = chunk_solid(7u8)
+    let widths: Inline[
+        u64,
+        15,
+    ] = [1, 2, 7, 8, 9, 31, 32, 33, 65, 127, 128, 129, 16383, 16384, 32768]
+    for width in widths {
+        let mut c = chunk_mixed_empty()
+        for idx in 0u64 .. CHUNK_VOXELS {
+            if (idx / width) % 2 == 0 {
+                let _ = chunk_set_voxel_mixed(mut c, (idx >> 5) & 31, idx >> 10, idx & 31, 7u8)
+            }
+        }
+        for delta in [false, true] {
+            list.clear(mut expected)
+            let mut start: u64 = 0
+            while start < CHUNK_VOXELS {
+                let sym = c.materials[start]
+                list.push(
+                    mut expected,
+                    if delta {
+                        sym ^ 7u8
+                    } else {
+                        sym
+                    },
+                )
+                let count = smaller(width, CHUNK_VOXELS - start)
+                let mut n = count
+                while n >= 128 {
+                    list.push(mut expected, int.truncate((n & 127) | 128))
+                    n = n >> 7
+                }
+                list.push(mut expected, int.truncate(n))
+                start += count
+            }
+            encode_chunk_rle(c, delta, base, mut encoded)
+            assert(encoded == expected)
+            let zero = bound bytes 0 {
+                result
+                    .unwrap(decode_chunk_rle_into(
+                    encoded,
+                    0,
+                    list.len(encoded),
+                    delta,
+                    base,
+                    mut dst,
+                ))
+            }
+            result.unwrap(zero)
+            assert(chunk_sha256(dst) == chunk_sha256(c))
+        }
     }
     Ok(())
 }
