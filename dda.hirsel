@@ -229,7 +229,12 @@ fn miss_hit(max_t_fp: u64, steps: u32) -> RayHit noalloc {
 // `visibility_mode`:
 //   - false (ballistic): skips on clear OR bit, stops early on AND bit (exact first voxel), descends to L0 otherwise.
 //   - true  (visibility/audio A1): skips on clear OR bit, stops early ONLY on AND bit, descends to L0 otherwise.
-fn dda_trace_internal(w: World, ray: RayFp, hierarchical: bool, visibility_mode: bool) -> RayHit {
+fn dda_trace_internal(
+    w: World,
+    ray: RayFp,
+    hierarchical: bool,
+    visibility_mode: bool,
+) -> RayHit noalloc {
     let mx: i64 = if ray.dx < 0 {
         -1i64
     } else {
@@ -544,18 +549,18 @@ fn unmirror_face(face_m: u8, fx: u8, fy: u8, fz: u8) -> u8 noalloc {
 
 /// Hierarchical ballistic DDA raycast (skips empty regions on clear OR bit, hits early on AND bit).
 /// Allocates zero bytes (runs under `bound bytes 0`).
-pub fn dda_raycast_ballistic(w: World, ray: RayFp) -> RayHit {
+pub fn dda_raycast_ballistic(w: World, ray: RayFp) -> RayHit noalloc {
     dda_trace_internal(w, ray, true, false)
 }
 
 /// Hierarchical A1 visibility raycast: skips on clear OR bit, stops early ONLY on an AND bit,
 /// and descends to L0 otherwise. Never reports blocked when L0 walk is clear.
-pub fn dda_raycast_visibility(w: World, ray: RayFp) -> RayHit {
+pub fn dda_raycast_visibility(w: World, ray: RayFp) -> RayHit noalloc {
     dda_trace_internal(w, ray, true, true)
 }
 
 /// Exact visibility predicate: true iff the ray from A to B is unobstructed (clear line of sight).
-pub fn dda_line_of_sight(w: World, ray: RayFp) -> bool {
+pub fn dda_line_of_sight(w: World, ray: RayFp) -> bool noalloc {
     !dda_raycast_visibility(w, ray).hit
 }
 

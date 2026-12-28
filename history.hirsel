@@ -1,0 +1,329 @@
+pub const TERRAIN_HISTORY_CELLS: u64 = 4096
+
+pub const TERRAIN_HISTORY_SNAPSHOTS: u64 = 64
+
+/// One material transition at a stable World slot and local material index.
+pub type TerrainChange: send {
+    slot: u64,
+    revision: u32,
+    index: u16,
+    before: u8,
+    after: u8,
+}
+
+/// Journal revisions in [complete_from, revision] are available between commands.
+pub type TerrainHistory: send {
+    revision: u32,
+    complete_from: u32,
+    cells: Inline[TerrainChange, 4096],
+    cell_head: u64,
+    cell_count: u64,
+    staged: bool,
+    stage_pos: Inline[VoxelCoord, 4096],
+    stage_mat: Inline[u8, 4096],
+    stage_count: u64,
+    stage_overflow: bool,
+    snap_tick: Inline[u32, 64],
+    snap_rev: Inline[u32, 64],
+    snap_count: u64,
+}
+
+pub fn new_terrain_history() -> TerrainHistory noalloc {
+    TerrainHistory(
+        revision: 0,
+        complete_from: 0,
+        cells: [TerrainChange(slot: 0, revision: 0, index: 0, before: 0, after: 0); 4096],
+        cell_head: 0,
+        cell_count: 0,
+        staged: false,
+        stage_pos: [VoxelCoord(x: 0, y: 0, z: 0); 4096],
+        stage_mat: [0; 4096],
+        stage_count: 0,
+        stage_overflow: false,
+        snap_tick: [0; 64],
+        snap_rev: [0; 64],
+        snap_count: 0,
+    )
+}
+
+/// Inclusive world voxel bounds (x0, y0, z0, x1, y1, z1) of a nonempty command.
+pub fn carve_cmd_voxel_bounds(
+    cmd: VoxelCarveCmd,
+) -> Option[(i32, i32, i32, i32, i32, i32)] noalloc {
+    let x: i32 = int.widen(cmd.x)
+    let y: i32 = int.widen(cmd.y)
+    let z: i32 = int.widen(cmd.z)
+    if cmd.op == CMD_VOXEL_SET {
+        return Some((x, y, z, x, y, z))
+    }
+    if cmd.op == CMD_SPHERE_CARVE {
+        let r: i32 = int.widen(cmd.param)
+        return Some((x - r, y - r, z - r, x + r, y + r, z + r))
+    }
+    if cmd.op == CMD_BOX_CARVE {
+        let sx: i32 = int.widen(cmd.param)
+        let sy: i32 = int.widen(cmd.flags & 255u16)
+        let sz: i32 = int.widen(cmd.flags >> 8u16)
+        if sx == 0 || sy == 0 || sz == 0 {
+            return None
+        }
+        return Some((x, y, z, x + sx - 1, y + sy - 1, z + sz - 1))
+    }
+    if cmd.op == CMD_BRICK_CLEAR || cmd.op == CMD_BRICK_MASK_CLEAR {
+        let brick: i32 = if cmd.op == CMD_BRICK_CLEAR {
+            int.widen((int.widen(cmd.param) : u16) | ((cmd.flags & 1u16) << 8u16))
+        } else {
+            int.widen(cmd.flags & 0x1FFu16)
+        }
+        let bx = x * 32 + (brick & 7) * 4
+        let by = y * 32 + ((brick >> 3) & 7) * 4
+        let bz = z * 32 + (brick >> 6) * 4
+        return Some((bx, by, bz, bx + 3, by + 3, bz + 3))
+    }
+    None
+}
+
+/// Capture possible before-images prior to applying one (possibly clipped) command.
+pub fn terrain_history_stage(mut h: TerrainHistory, grid: World, cmd: VoxelCarveCmd) noalloc {
+    assert(!h.staged)
+    h.staged = true
+    h.stage_count = 0
+    h.stage_overflow = false
+    let Some((x0, y0, z0, x1, y1, z1)) = carve_cmd_voxel_bounds(cmd) else {
+        return
+    }
+    if cmd.op == CMD_VOXEL_SET {
+        h.stage_pos[0] = VoxelCoord(x: x0, y: y0, z: z0)
+        h.stage_mat[0] = world_material(grid, x0, y0, z0)
+        h.stage_count = 1
+        return
+    }
+    let lo = voxel_to_chunk(x0, y0, z0)
+    let hi = voxel_to_chunk(x1, y1, z1)
+    for cy in lo.y ..= hi.y {
+        for cz in lo.z ..= hi.z {
+            for cx in lo.x ..= hi.x {
+                let Some(slot) = world_chunk_slot(grid, ChunkCoord(x: cx, y: cy, z: cz)) else {
+                    continue
+                }
+                let c = grid.chunks[slot]
+                if c.occ_l2 == 0 {
+                    continue
+                }
+                let (lx, hx) = local_span(x0, x1 + 1, cx * 32)
+                let (ly, hy) = local_span(y0, y1 + 1, cy * 32)
+                let (lz, hz) = local_span(z0, z1 + 1, cz * 32)
+                let mask = z_range_mask(lz, hz)
+                for y in ly .. hy {
+                    for x in lx .. hx {
+                        let mut bits = chunk_col_occ(c, x, y) & mask
+                        while bits != 0 {
+                            let i = h.stage_count
+                            if i == TERRAIN_HISTORY_CELLS {
+                                h.stage_overflow = true
+                                return
+                            }
+                            let z: u64 = int.widen(int.trailing_zeros(bits))
+                            h.stage_pos[
+                                i
+                            ] = VoxelCoord(
+                                x: cx * 32 + (int.narrow(x) : i32),
+                                y: cy * 32 + (int.narrow(y) : i32),
+                                z: cz * 32 + (int.narrow(z) : i32),
+                            )
+                            h.stage_mat[i] = chunk_material(c, x, y, z)
+                            h.stage_count = i + 1
+                            bits &= bits - 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn terrain_index(x: i32, y: i32, z: i32) -> u16 noalloc {
+    int.truncate(mat_index(local_mod32(x), local_mod32(y), local_mod32(z)))
+}
+
+/// Advance even on a no-op. Losing any part of an edit expires its entire predecessor.
+pub fn terrain_history_commit(mut h: TerrainHistory, grid: World) noalloc {
+    assert(h.staged)
+    h.staged = false
+    h.revision = int.wrapping_add(h.revision, 1)
+    if h.revision == 0 {
+        h.snap_count = 0
+    }
+    if h.stage_overflow || h.revision == 0 {
+        h.complete_from = h.revision
+        h.cell_count = 0
+        h.cell_head = 0
+        return
+    }
+    for i in 0u64 .. h.stage_count {
+        let p = h.stage_pos[i]
+        let Some(slot) = world_chunk_slot(grid, voxel_to_chunk(p.x, p.y, p.z)) else {
+            continue
+        }
+        let after = chunk_material(
+            grid.chunks[slot],
+            local_mod32(p.x),
+            local_mod32(p.y),
+            local_mod32(p.z),
+        )
+        if after == h.stage_mat[i] {
+            continue
+        }
+        let at = h.cell_head
+        if h.cell_count == TERRAIN_HISTORY_CELLS {
+            h.complete_from = h.cells[at].revision
+        } else {
+            h.cell_count += 1
+        }
+        h.cells[
+            at
+        ] = TerrainChange(
+            slot,
+            revision: h.revision,
+            index: terrain_index(p.x, p.y, p.z),
+            before: h.stage_mat[i],
+            after,
+        )
+        h.cell_head = (at + 1) % TERRAIN_HISTORY_CELLS
+    }
+}
+
+fn terrain_tick_before(a: u32, b: u32) -> bool noalloc {
+    let distance = int.wrapping_sub(b, a)
+    distance != 0 && distance < 0x80000000u32
+}
+
+/// Retain the newest distinct ticks within a half-range window. First sample wins.
+pub fn terrain_history_note_snapshot(
+    mut h: TerrainHistory,
+    server_tick: u32,
+    revision: u32,
+) noalloc {
+    let mut oldest = 0u64
+    for i in 0u64 .. h.snap_count {
+        if h.snap_tick[i] == server_tick {
+            return
+        }
+        if terrain_tick_before(h.snap_tick[i], h.snap_tick[oldest]) {
+            oldest = i
+        }
+    }
+    let at = if h.snap_count < TERRAIN_HISTORY_SNAPSHOTS {
+        let next = h.snap_count
+        h.snap_count += 1
+        next
+    } else {
+        if !terrain_tick_before(h.snap_tick[oldest], server_tick) {
+            return
+        }
+        oldest
+    }
+    h.snap_tick[at] = server_tick
+    h.snap_rev[at] = revision
+}
+
+/// Exact bracket sample only. The reported revision may still be pending or already expired.
+pub fn terrain_revision_at(h: TerrainHistory, tick: u32) -> Option[u32] noalloc {
+    for i in 0u64 .. h.snap_count {
+        if h.snap_tick[i] == tick {
+            return Some(h.snap_rev[i])
+        }
+    }
+    None
+}
+
+fn terrain_available(h: TerrainHistory, revision: u32) -> bool noalloc {
+    !h.staged && h.complete_from <= revision && revision <= h.revision
+}
+
+fn recent_change(h: TerrainHistory, offset: u64) -> TerrainChange noalloc {
+    h.cells[(h.cell_head + TERRAIN_HISTORY_CELLS - 1 - offset) % TERRAIN_HISTORY_CELLS]
+}
+
+/// Read a single cell without borrowing the world exclusively.
+pub fn terrain_material_at(
+    grid: World,
+    h: TerrainHistory,
+    revision: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option[u8] noalloc {
+    if !terrain_available(h, revision) {
+        return None
+    }
+    let Some(slot) = world_chunk_slot(grid, voxel_to_chunk(x, y, z)) else {
+        return Some(MAT_AIR)
+    }
+    let index = terrain_index(x, y, z)
+    let mut mat = chunk_material(grid.chunks[slot], local_mod32(x), local_mod32(y), local_mod32(z))
+    for offset in 0u64 .. h.cell_count {
+        let change = recent_change(h, offset)
+        if change.revision <= revision {
+            break
+        }
+        if change.slot == slot && change.index == index {
+            if change.after != mat {
+                return None
+            }
+            mat = change.before
+        }
+    }
+    Some(mat)
+}
+
+fn write_terrain_change(mut grid: World, change: TerrainChange, mat: u8) noalloc {
+    let index: u64 = int.widen(change.index)
+    let _ = chunk_set_voxel_mixed(
+        mut grid.chunks[change.slot],
+        (index >> 5) & 31,
+        index >> 10,
+        index & 31,
+        mat,
+    )
+}
+
+/// Borrow the ordinary collision world at an available revision. Restore every
+/// applied change in forward order before returning, including callback errors.
+pub fn with_terrain_at[R: noalloc_drop](
+    mut grid: World,
+    h: TerrainHistory,
+    revision: u32,
+    f: scoped fn(World) -> R noalloc,
+) -> Option[R] noalloc {
+    if !terrain_available(h, revision) {
+        return None
+    }
+    let mut undone = 0u64
+    let mut valid = true
+    while undone < h.cell_count {
+        let change = recent_change(h, undone)
+        if change.revision <= revision {
+            break
+        }
+        if change.slot >= world_chunk_count(grid)
+            || grid.chunks[change.slot].homogeneous_mat != HOMO_MIXED
+            || grid.chunks[change.slot].materials[change.index] != change.after {
+            valid = false
+            break
+        }
+        write_terrain_change(mut grid, change, change.before)
+        undone += 1
+    }
+    let answer = if valid {
+        Some(f(grid))
+    } else {
+        None
+    }
+    while undone > 0 {
+        undone -= 1
+        let change = recent_change(h, undone)
+        write_terrain_change(mut grid, change, change.after)
+    }
+    take answer
+}
