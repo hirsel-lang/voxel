@@ -1,0 +1,141 @@
+//! Immutable occupancy snapshot for userspace visibility and spatial queries.
+
+pub type OccupancySnapshot: shareable + send + cross {
+    min_cx: i32,
+    min_cy: i32,
+    min_cz: i32,
+    dim_x: u64,
+    dim_y: u64,
+    dim_z: u64,
+    chunk_count: u64,
+    slot_grid: List[i32],
+    // Per-chunk L0 columns (chunk_count * 1024 u32 words; col = (y << 5) | x, bit z is solid).
+    occ_l0: List[u32],
+    // Per-chunk L1 OR/AND pyramids (chunk_count * 8 u64 words).
+    occ_l1: List[u64],
+    and_l1: List[u64],
+    // Per-chunk L2 OR/AND octants, 15-bit air connectivity, 6-bit solid sides, homogeneous tag.
+    occ_l2: List[u8],
+    and_l2: List[u8],
+    air_vis: List[u16],
+    solid_sides: List[u8],
+    homo_mat: List[u8]
+}
+
+/// Flatten a `voxel.World` into a cache-hot, `shareable + cross` `OccupancySnapshot` preserving
+/// L0 occupancy, L1/L2 OR+AND pyramids, and 15-bit face-pair air connectivity.
+fn nonneg_i32_to_u64(x: i32) -> u64 noalloc {
+    let u: u32 = int.truncate(x)
+    int.widen(u)
+}
+
+pub fn flatten_occupancy_snapshot(w: World) -> OccupancySnapshot {
+    let n = world_chunk_count(w)
+    if n == 0u64 {
+        return OccupancySnapshot(
+            min_cx: 0i32,
+            min_cy: 0i32,
+            min_cz: 0i32,
+            dim_x: 0u64,
+            dim_y: 0u64,
+            dim_z: 0u64,
+            chunk_count: 0u64,
+            slot_grid: list.new(),
+            occ_l0: list.new(),
+            occ_l1: list.new(),
+            and_l1: list.new(),
+            occ_l2: list.new(),
+            and_l2: list.new(),
+            air_vis: list.new(),
+            solid_sides: list.new(),
+            homo_mat: list.new(),
+        )
+    }
+    let c0 = w.coords[0]
+    let mut min_x = c0.x
+    let mut max_x = c0.x
+    let mut min_y = c0.y
+    let mut max_y = c0.y
+    let mut min_z = c0.z
+    let mut max_z = c0.z
+    for i in 1u64 .. n {
+        let c = w.coords[i]
+        if c.x < min_x {
+            min_x = c.x
+        }
+        if c.x > max_x {
+            max_x = c.x
+        }
+        if c.y < min_y {
+            min_y = c.y
+        }
+        if c.y > max_y {
+            max_y = c.y
+        }
+        if c.z < min_z {
+            min_z = c.z
+        }
+        if c.z > max_z {
+            max_z = c.z
+        }
+    }
+    let dx: u64 = nonneg_i32_to_u64(max_x - min_x) + 1u64
+    let dy: u64 = nonneg_i32_to_u64(max_y - min_y) + 1u64
+    let dz: u64 = nonneg_i32_to_u64(max_z - min_z) + 1u64
+    let grid_len = dx * dy * dz
+    let mut slot_grid: List[i32] = list.with_capacity(grid_len)
+    list.fill(mut slot_grid, grid_len, -1i32)
+    let mut occ_l0: List[u32] = list.with_capacity(n * CHUNK_COLS)
+    let mut occ_l1: List[u64] = list.with_capacity(n * 8u64)
+    let mut and_l1: List[u64] = list.with_capacity(n * 8u64)
+    let mut occ_l2: List[u8] = list.with_capacity(n)
+    let mut and_l2: List[u8] = list.with_capacity(n)
+    let mut air_vis: List[u16] = list.with_capacity(n)
+    let mut solid_sides: List[u8] = list.with_capacity(n)
+    let mut homo_mat: List[u8] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let c = w.coords[i]
+        let lx = nonneg_i32_to_u64(c.x - min_x)
+        let ly = nonneg_i32_to_u64(c.y - min_y)
+        let lz = nonneg_i32_to_u64(c.z - min_z)
+        slot_grid[(ly * dz + lz) * dx + lx] = int.truncate(i)
+        let ch = w.chunks[i]
+        for bz in 0u64 .. 8u64 {
+            list.push(mut occ_l1, ch.occ_l1[bz])
+            list.push(mut and_l1, ch.and_l1[bz])
+        }
+        list.push(mut occ_l2, ch.occ_l2)
+        list.push(mut and_l2, ch.and_l2)
+        list.push(mut air_vis, ch.air_vis)
+        list.push(mut solid_sides, ch.solid_sides)
+        list.push(mut homo_mat, ch.homogeneous_mat)
+        if ch.homogeneous_mat == HOMO_AIR {
+            list.fill(mut occ_l0, CHUNK_COLS, 0u32)
+        } else if ch.homogeneous_mat != HOMO_MIXED {
+            list.fill(mut occ_l0, CHUNK_COLS, 0xFFFFFFFFu32)
+        } else {
+            for col in 0u64 .. CHUNK_COLS {
+                list.push(mut occ_l0, ch.occ_l0[col])
+            }
+        }
+    }
+    OccupancySnapshot(
+        min_cx: min_x,
+        min_cy: min_y,
+        min_cz: min_z,
+        dim_x: dx,
+        dim_y: dy,
+        dim_z: dz,
+        chunk_count: n,
+        slot_grid: take slot_grid,
+        occ_l0: take occ_l0,
+        occ_l1: take occ_l1,
+        and_l1: take and_l1,
+        occ_l2: take occ_l2,
+        and_l2: take and_l2,
+        air_vis: take air_vis,
+        solid_sides: take solid_sides,
+        homo_mat: take homo_mat,
+    )
+}
+

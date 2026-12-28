@@ -11,6 +11,7 @@ pkg_v1.Workspace(
         charge: ChargeV1,
         sources: [
             ("storage.hirsel", "voxel"),
+            ("snapshot.hirsel", "voxel"),
             ("carve.hirsel", "voxel"),
             ("history.hirsel", "voxel"),
             ("mesh.hirsel", "voxel"),
