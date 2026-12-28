@@ -51,6 +51,7 @@ jobs:
         hirsel.ai/voxel@1/voxel/wire_refuses_malformed_frames
         hirsel.ai/voxel@1/voxel/wire_run_boundaries_match_scalar_bytes_and_occupancy
         hirsel.ai/voxel@1/voxel/sphere_carve_matches_voxel_scan
+        hirsel.ai/voxel@1/voxel/terrain_history_matches_command_prefixes
 
   macos:
     runs-on: macos-26
