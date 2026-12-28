@@ -138,4 +138,3 @@ pub fn flatten_occupancy_snapshot(w: World) -> OccupancySnapshot {
         homo_mat: take homo_mat,
     )
 }
-
